@@ -1762,6 +1762,33 @@ export function pagedDisjunctOnly(form, pathAttrs, indexedPaths, link) {
   return (t) => !drop.has(t[1]) && !(dropNull.has(t[1]) && t[2] === null);
 }
 
+// Legacy's refresh lists the session's stale queries, then recomputes each one
+// (session.clj handle-refresh! -> query.clj instaql-query-reactive! ->
+// store.clj bump-instaql-version!, which creates the query when it is
+// missing). Refreshes and add-query / remove-query run on different queues
+// (session.clj group-key), so a query removed in between is registered again
+// and the next add-query of it answers add-query-exists. The stray is a live
+// registration: a later write marks it stale like any other, and a refresh
+// already past its listing registers it again after the harness removed it
+// too, so one removal is not always enough (fuzz-perms seed 7 op 423, run
+// 51772757813: twice in a row right after a write).
+//
+// `first` is the answer to an add-query; while it is add-query-exists and
+// `stray` holds, `remove` the query and `ask` again, at most
+// STRAY_QUERY_ATTEMPTS times. An add-query-exists that outlives that is
+// returned, and compared, as it is.
+export const STRAY_QUERY_ATTEMPTS = 3;
+export async function reaskStrayQuery(first, { stray, remove, ask }) {
+  let reply = first;
+  let strays = 0;
+  while (stray && reply.op === "add-query-exists" && strays < STRAY_QUERY_ATTEMPTS) {
+    strays++;
+    await remove();
+    reply = await ask();
+  }
+  return { reply, strays };
+}
+
 // An outcome of fuzz-perms (one-shot / walk page `query`, `admin-sse-walk`,
 // `checkpoint`) with the flags of stringOrderFlagBranches replaced by a
 // marker in namespace `ns`'s page-info; booleans only.
