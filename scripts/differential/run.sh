@@ -247,6 +247,8 @@ echo "== differential paged disjunct where-row self-test =="
 node paged-disjunct.test.mjs
 echo "== differential diverted page-subscribe self-test =="
 node diverted-subs.test.mjs
+echo "== differential re-registered query self-test =="
+node stray-query.test.mjs
 echo "== differential per-subscription checkpoint excuse self-test =="
 node checkpoint-subs.test.mjs
 echo "== differential mixed fixed-id hash self-test =="

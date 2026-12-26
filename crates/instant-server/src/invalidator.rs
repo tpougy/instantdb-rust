@@ -1381,6 +1381,33 @@ mod tests {
         survives_outage(false, true).await;
     }
 
+    /// A query the client removes while a refresh recomputes it stays
+    /// removed. Legacy's refresh registers it again, so its next add-query
+    /// answers `add-query-exists` with no result (docs/PARITY.md,
+    /// `add-query-exists`; fuzz-perms seed 7 op 423).
+    #[tokio::test]
+    async fn a_query_removed_during_its_refresh_stays_removed() {
+        let db = bootstrapped_state().await;
+        let (app_id, items) = items_app(&db).await;
+        let (proxy, state) = FlakyDb::start().await;
+        let q = json!({"items": {}});
+        let (session, _frames) = subscribe(&state, app_id, true, std::slice::from_ref(&q)).await;
+        service::load_attrs(&state, app_id).await.expect("attrs");
+
+        // the outage holds the refresh between picking the query and
+        // delivering its result
+        proxy.set_up(false);
+        let tx_id = set_rank(&db, app_id, &items, Uuid::new_v4(), 1).await;
+        enqueue(&state, app_id, tx_id);
+        proxy.retrying().await;
+        let removed = session.state.lock().await.queries.remove(&q.to_string());
+        assert!(removed.is_some());
+        proxy.set_up(true);
+
+        worker_done(&state, app_id).await;
+        assert!(session.state.lock().await.queries.is_empty());
+    }
+
     /// Postgres reports a restart to an open connection as a database error
     /// of its own (57P01), not as an I/O error.
     #[tokio::test]

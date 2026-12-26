@@ -48,6 +48,7 @@ import {
   projectAnyResult,
   projectTree,
   psql,
+  reaskStrayQuery,
   settle,
   stripDivertedSubs,
   uuid,
@@ -879,18 +880,27 @@ async function runOn(serverName, plan, witnessAsk = null) {
   // can re-register a query removed while it recomputes it (query.clj
   // instaql-query-reactive! -> bump-instaql-version!), and a later
   // add-query of it then answers add-query-exists. That is a legacy race,
-  // not an outcome: remove the stray query and ask again.
+  // not an outcome: remove the stray query and ask again (lib.mjs
+  // reaskStrayQuery). Only a query this session asked before and no longer
+  // holds can be a stray: an add-query-exists from this server, for a held
+  // subscription or for a query the session never asked is still compared.
   const held = Object.fromEntries(SESSIONS.map((s) => [s, new Set()]));
+  const asked = Object.fromEntries(SESSIONS.map((s) => [s, new Set()]));
   let reregistered = 0;
-  const addQuery = async (s, q) => {
-    let r = await queryReply(s, send(s, { op: "add-query", q }), q);
-    if (r.op === "add-query-exists" && serverName === "legacy" && !held[s].has(canon(normalize(q)))) {
-      reregistered++;
-      await removeQuery(s, q);
-      r = await queryReply(s, send(s, { op: "add-query", q }), q);
-    }
-    return r;
+  // sends the add-query; the returned function awaits its answer
+  const startAddQuery = (s, q) => {
+    const key = canon(normalize(q));
+    const stray = serverName === "legacy" && asked[s].has(key) && !held[s].has(key);
+    asked[s].add(key);
+    const ask = () => queryReply(s, send(s, { op: "add-query", q }), q);
+    const first = ask();
+    return async () => {
+      const { reply, strays } = await reaskStrayQuery(await first, { stray, remove: () => removeQuery(s, q), ask });
+      reregistered += strays;
+      return reply;
+    };
   };
+  const addQuery = (s, q) => startAddQuery(s, q)();
   const outcomes = [];
   for (const [i, op] of plan.script.entries()) {
     // debugging: stop after op STOP_AT, leaving the data as it was then
@@ -997,14 +1007,9 @@ async function runOn(serverName, plan, witnessAsk = null) {
         subQ[s].set(canon(normalize(op.q)), op.q);
       }
       const c1 = send(s, { op: "transact", "tx-steps": op.first });
-      const cq = send(s, { op: "add-query", q: op.q });
+      const queryAnswer = startAddQuery(s, op.q);
       const c2 = send(s, { op: "transact", "tx-steps": op.second });
-      let [r1, rq, r2] = await Promise.all([txReply(s, c1), queryReply(s, cq, op.q), txReply(s, c2)]);
-      if (rq.op === "add-query-exists" && serverName === "legacy" && !held[s].has(canon(normalize(op.q)))) {
-        reregistered++;
-        await removeQuery(s, op.q);
-        rq = await addQuery(s, op.q);
-      }
+      const [r1, rq, r2] = await Promise.all([txReply(s, c1), queryAnswer(), txReply(s, c2)]);
       if (!op.subscribe && rq.op === "add-query-ok") {
         // let the second transact's refresh land first: legacy's refresh
         // re-registers a query removed while it recomputes it

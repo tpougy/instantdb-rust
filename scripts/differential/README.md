@@ -699,8 +699,13 @@ rotation doesn't run it twice).
     views sharing at least one hidden row), with rust's session equal to its
     fresh probe and a `data.ref` view rule, is accepted; a stale rust session,
     a different page shape or any other difference fails.
-  - `add-query-exists` for a query the session removed (legacy's refresh
-    re-registers it): the query is removed and asked again.
+  - `add-query-exists` for a query the session asked before and removed
+    (legacy's refresh re-registers it): the query is removed and asked again,
+    at most three times, since a refresh already under way can register it
+    again after that removal too (seed 7 op 423, run 51772757813; lib.mjs
+    `reaskStrayQuery`, pinned by `stray-query.test.mjs`). Any
+    `add-query-exists` from this server, for a held subscription, or for a
+    query the session never asked still fails.
   - a legacy refresh 500 caused by another session's cancelled shared
     datalog computation (nightly seed 9 op 73; `legacyCancelledRefresh` in
     lib.mjs, pinned by `cancelled-refresh.test.mjs`, which run.sh runs
