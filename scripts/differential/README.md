@@ -1212,15 +1212,17 @@ rotation doesn't run it twice).
   create / update / merge / delete combined with links, link + unlink in one
   tx, cardinality-one replacement, self links, check order, lookups for
   either end, targets that don't exist, inline attrs, rules that throw or
-  don't compile, and `rules-override`. Each seed adds generated rules and
+  don't compile, which of several unknown `ref()` paths is reported, and
+  `rules-override`. Each seed adds generated rules and
   transactions of the same shapes. Deliberate divergences are pinned
   `EXCEPTIONS` and rewrites in the script (an unhit one fails the run), and a
   run where no transaction is allowed, denied, or fails either way fails too.
   A check legacy lists twice because its program cache evicted the rule
   mid-transaction is folded and counted ("legacy repeats").
-  `node fuzz-link-perms.mjs <app> <app> <token> [seed] [worlds]`; seed 901
-  with 30 generated worlds per PR (`FUZZ_LINKPERMS_SEEDS` /
-  `FUZZ_LINKPERMS_ROUNDS`), 901 plus seven fresh seeds with 90 nightly;
+  `node fuzz-link-perms.mjs <app> <app> <token> [seed] [worlds]`; seeds
+  901, 106435 and 106445 with 30 generated worlds per PR
+  (`FUZZ_LINKPERMS_SEEDS` / `FUZZ_LINKPERMS_ROUNDS`), those plus seven fresh
+  seeds with 90 nightly;
   `ONLY=<regex>` narrows to matching world names, `DUMP=1` prints every
   outcome.
 - `fuzz-race.mjs` — **rust-only** subscription race invariants (issue #51):

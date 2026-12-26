@@ -21,10 +21,10 @@ use serde_json::{json, Map, Value};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
+use super::ref_order::{first_ref_path_error, RefData};
 use super::{
     build_auth_value, compile_error, eval_program_result, fetch_stored_entity_maps, get_in,
-    is_permitted, ref_path_error, resolve_ref_path, AuthCtx, EvalEnv, Program, Rules,
-    REFS_PENDING_KEY,
+    is_permitted, resolve_ref_path, AuthCtx, EvalEnv, Program, Rules, REFS_PENDING_KEY,
 };
 use crate::attr::{Attr, AttrMap, ValueType};
 use crate::cel_eval::PENDING_REF;
@@ -1039,13 +1039,33 @@ struct Evaluation<'a> {
     linked: Option<Value>,
 }
 
+impl Evaluation<'_> {
+    /// What `<root>.ref(path)` reads; None where it is `[]` without a query.
+    fn ref_data(&self, auth: &Value, root: &str, path: &str) -> Option<RefData> {
+        let (etype, eid, path) = match root {
+            "auth" => ("$users", ref_root(auth), path.strip_prefix("$user.")?),
+            "linkedData" => {
+                let linked = self.check.bindings.linked.as_ref()?;
+                (linked.etype.as_str(), linked.ref_root(), path)
+            }
+            _ => (self.check.etype.as_str(), ref_root(&self.data), path),
+        };
+        Some(RefData {
+            etype: etype.to_string(),
+            eid: eid?,
+            path: path.to_string(),
+        })
+    }
+}
+
 /// Legacy `run-checks!` + `eval-programs!` (cel.clj:679-731). Every check is
 /// evaluated before any verdict is looked at, so a rule that throws wins over
 /// one that denies. The first round runs without any `ref()` value; the refs
 /// that the unfinished checks reached are then fetched, and those checks run
 /// again, until none is left. A check without a rule finishes in its place
 /// in the first round. A ref path that names no attribute fails the
-/// request when it is fetched, whatever the rest of its rule says. Checks are
+/// request when it is fetched, whatever the rest of its rule says; of several
+/// in one round, the one legacy fetches first (see `ref_order`). Checks are
 /// listed in the order they finished, which also picks the denied check the
 /// error names.
 async fn run_checks(
@@ -1114,47 +1134,37 @@ async fn run_checks(
                 Err(e) => return Err(e),
             }
         }
+        let wanted: Vec<RefData> = unfinished
+            .iter()
+            .flat_map(|(eval, refs)| refs.iter().map(move |r| (eval, r)))
+            .filter_map(|(eval, r)| eval.ref_data(&auth_value, r[0].as_str()?, r[1].as_str()?))
+            .collect();
+        if let Some(e) = first_ref_path_error(attrs, &wanted) {
+            return Err(e);
+        }
         todo = vec![];
         for (mut eval, refs) in unfinished {
             for r in &refs {
                 let (Some(root), Some(path)) = (r[0].as_str(), r[1].as_str()) else {
                     continue;
                 };
-                let (map, etype, eid, walk) = match root {
-                    "auth" => {
-                        let eid = ref_root(&auth_value);
-                        let walk = path.strip_prefix("$user.");
-                        (Some(&mut auth_value), "$users", eid, walk)
-                    }
-                    "linkedData" => {
-                        let linked = eval.check.bindings.linked.as_ref();
-                        (
-                            eval.linked.as_mut(),
-                            linked.map_or("", |l| l.etype.as_str()),
-                            linked.and_then(Linked::ref_root),
-                            Some(path),
-                        )
-                    }
-                    _ => {
-                        let eid = ref_root(&eval.data);
-                        let etype = eval.check.etype.as_str();
-                        (Some(&mut eval.data), etype, eid, Some(path))
-                    }
+                let data = eval.ref_data(&auth_value, root, path);
+                let map = match root {
+                    "auth" => Some(&mut auth_value),
+                    "linkedData" => eval.linked.as_mut(),
+                    _ => Some(&mut eval.data),
                 };
                 let Some(map) = map else { continue };
                 if map["_refs"].get(path).is_some() {
                     continue;
                 }
-                let value = match (eid, walk) {
-                    (Some(eid), Some(walk)) => {
-                        if let Some(e) = ref_path_error(attrs, etype, walk) {
-                            return Err(e);
-                        }
-                        resolve_ref_path(conn, app_id, attrs, etype, eid, walk, None).await?
+                map["_refs"][path] = match data {
+                    Some(d) => {
+                        resolve_ref_path(conn, app_id, attrs, &d.etype, d.eid, &d.path, None)
+                            .await?
                     }
-                    _ => json!([]),
+                    None => json!([]),
                 };
-                map["_refs"][path] = value;
             }
             todo.push(eval);
         }

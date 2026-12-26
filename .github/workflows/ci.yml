@@ -361,7 +361,7 @@ jobs:
   #   webhookfuzz / race / conflicts, each    ~31/33/17    ~43/33/17
   #   syncfuzz / authfuzz, each               ~30/12       ~49/15
   #   streamfuzz / dashfuzz / celerrors, all  ~29/67/12    ~148/144/97
-  #   linkperms, per wave (1 at PR, 4 nightly)  ~40       ~220
+  #   linkperms, per wave (3 at PR, 4 nightly)  ~40       ~220
   #   replay + reftopics + stress             ~155         ~160
   #   dash + storage + rulewheres + errors    ~175         ~145
   #   schemapush, all                         ~46          ~60
@@ -531,7 +531,7 @@ jobs:
           # what the old fixed nightly lists had (fuzz 22+40, perms 4+12,
           # presence 4+8, fuzzschema 8+4, storage 3+7, sync 3+7, streams 3+5,
           # webhooks 2+5, auth 5+7, schemapush 7+7, dash 3+9, celerrors 1+7,
-          # linkperms 1+7,
+          # linkperms 3+7,
           # race 3+7). A dispatch's `seeds` input runs specific extra seeds
           # (and then skips its own fresh ones unless seed_rotation is set).
           # run.sh prints the whole plan first and writes each leg's runs,
@@ -724,9 +724,16 @@ jobs:
           FUZZ_CELERRORS_SEEDS: "801"
           FUZZ_CELERRORS_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '80' || '40' }}
           FUZZ_CELERRORS_JOBS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '4' || '1' }}
-          FUZZ_LINKPERMS_SEEDS: "901"
+          # link / unlink rules. 106435 and 106445 (scheduled runs 51772757813
+          # and 51815528371) had several ref() paths that name no attr, and
+          # legacy names the one it fetches first, in hash order of the
+          # entity ids. Those start with the run's app id, so a seed only
+          # shows it on some runs (and 106435 does in world 61, past PR
+          # depth): the fixed error/ref-missing-attr-order-* worlds cover the
+          # shape on every seed.
+          FUZZ_LINKPERMS_SEEDS: "901 106435 106445"
           FUZZ_LINKPERMS_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '90' || '30' }}
-          FUZZ_LINKPERMS_JOBS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '4' || '1' }}
+          FUZZ_LINKPERMS_JOBS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '4' || '3' }}
           FUZZ_RACE_SEEDS: "1 2 3"
           RACE_URL: http://localhost:8885
         run: KEEP=1 ./scripts/differential/run.sh

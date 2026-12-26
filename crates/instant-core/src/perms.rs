@@ -12,6 +12,7 @@ use crate::error::{InstantError, Result};
 use crate::instaql::QueryResult;
 use crate::topics::LookupTopics;
 
+mod ref_order;
 mod transact;
 pub use transact::{permissioned_transact, permissioned_transact_checked};
 

@@ -549,7 +549,7 @@ fn legacy_in_order(vals: &[Value]) -> Vec<Value> {
     deduped
 }
 
-fn clojure_hash_route(hash: i32) -> [u8; 7] {
+pub(crate) fn clojure_hash_route(hash: i32) -> [u8; 7] {
     let h = hash as u32;
     std::array::from_fn(|i| ((h >> (5 * i)) & 0x1f) as u8)
 }
@@ -616,7 +616,7 @@ fn java_biginteger_hash(token: &str) -> i32 {
     }
 }
 
-fn java_string_hash(s: &str) -> i32 {
+pub(crate) fn java_string_hash(s: &str) -> i32 {
     let mut h: i32 = 0;
     for c in s.encode_utf16() {
         h = h.wrapping_mul(31).wrapping_add(c as i32);
@@ -643,7 +643,7 @@ fn murmur3_fmix(mut h1: i32, length: i32) -> i32 {
     h1 ^ ((h1 as u32) >> 16) as i32
 }
 
-fn murmur3_hash_int(input: i32) -> i32 {
+pub(crate) fn murmur3_hash_int(input: i32) -> i32 {
     if input == 0 {
         return 0;
     }
@@ -676,8 +676,13 @@ fn murmur3_hash_ordered(v: &Value) -> i32 {
         hash = 31i32.wrapping_add(clojure_hasheq(v));
         n = 1;
     }
+    murmur3_mix_coll_hash(hash, n)
+}
+
+/// `Murmur3.mixCollHash`: the last step of a Clojure collection's `hasheq`.
+pub(crate) fn murmur3_mix_coll_hash(hash: i32, count: i32) -> i32 {
     let h1 = murmur3_mix_h1(0, murmur3_mix_k1(hash));
-    murmur3_fmix(h1, n)
+    murmur3_fmix(h1, count)
 }
 
 /// One where value, checked against legacy's `::where-v` spec
