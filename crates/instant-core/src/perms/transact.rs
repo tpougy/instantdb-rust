@@ -23,8 +23,8 @@ use uuid::Uuid;
 
 use super::ref_order::{first_ref_path_error, RefData};
 use super::{
-    build_auth_value, compile_error, eval_program_result, fetch_stored_entity_maps, get_in,
-    is_permitted, resolve_ref_path, AuthCtx, EvalEnv, Program, Rules, REFS_PENDING_KEY,
+    build_auth_value, compile_error, eval_program_result, fetch_stored_entity_maps, is_permitted,
+    resolve_ref_path, AuthCtx, EvalEnv, Program, Rules, REFS_PENDING_KEY,
 };
 use crate::attr::{Attr, AttrMap, ValueType};
 use crate::cel_eval::PENDING_REF;
@@ -519,11 +519,7 @@ impl Checker<'_> {
         }
         let program = match label {
             Some(label) => self.rules.link_program(etype, action, label),
-            None => {
-                let p = self.rules.program(etype, action);
-                // no rule and no system default: `{:result true}`
-                (!p.path.is_empty() || etype.starts_with('$')).then_some(p)
-            }
+            None => self.rules.program_if_any(etype, action),
         };
         if let Some(e) = program.as_ref().and_then(compile_error) {
             return Err(e);
@@ -1184,19 +1180,7 @@ async fn run_checks(
 /// A check as the perms-check sandbox shows it (admin/routes.clj:361-374).
 fn check_result(rules: &Rules, check: &Check, result: Value) -> Value {
     let program = match &check.verdict {
-        Verdict::Rule(p) => {
-            // the rule as written, a boolean included
-            let path: Vec<&str> = p.path.iter().map(String::as_str).collect();
-            let written = (!path.is_empty())
-                .then(|| get_in(&rules.code, &path))
-                .flatten();
-            json!({
-                "etype": check.etype,
-                "action": check.action,
-                "code": p.code(),
-                "display-code": written.cloned().unwrap_or_else(|| json!(p.expr)),
-            })
-        }
+        Verdict::Rule(p) => rules.shown_program(&check.etype, check.action, p),
         _ => json!({}),
     };
     let mut out = json!({
