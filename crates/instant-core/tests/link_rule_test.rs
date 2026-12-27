@@ -486,6 +486,61 @@ async fn unknown_ref_paths_and_new_data_refs() {
     assert_eq!(e.error_type, "permission-evaluation-failed");
 }
 
+/// Of several `ref()` paths that name no attribute, the error names the one
+/// legacy fetches first: the order of a Clojure set of `{:eid :etype
+/// :path-str}` maps, so it follows the entity ids and not the rule's text. The
+/// expected names are what legacy's `prefetch-missing-ref-datas` grouping
+/// gives on Clojure 1.12.0.
+#[tokio::test]
+async fn the_reported_unknown_ref_path_is_the_one_legacy_fetches_first() {
+    let w = World::new().await;
+    let owner = Uuid::parse_str("00000000-0000-4000-8000-0000000000b1").unwrap();
+    let one_end = [
+        "data.ref('alpha.x') == [] && data.ref('zeta.x') == []",
+        "data.ref('zeta.x') == [] && data.ref('owner.name') == [] && data.ref('alpha.x') == []",
+    ];
+    let both_ends = [
+        "data.ref('alpha.x') == [] && data.ref('zeta.x') == [] && linkedData.ref('beta.x') == []",
+        "linkedData.ref('beta.x') == [] || data.ref('zeta.x') == [] || data.ref('alpha.x') == []",
+    ];
+    // past 8 paths the map that groups them iterates by hash too
+    let nine = (1..=9)
+        .map(|i| format!("data.ref('p{i}.x') == []"))
+        .collect::<Vec<_>>()
+        .join(" && ");
+    for (todo, one, both) in [
+        ("a1", ["todos", "zeta"], ["todos", "zeta"]),
+        ("a2", ["todos", "zeta"], ["owners", "beta"]),
+        ("a3", ["todos", "alpha"], ["todos", "alpha"]),
+        ("a4", ["todos", "zeta"], ["owners", "beta"]),
+    ] {
+        let todo = Uuid::parse_str(&format!("00000000-0000-4000-8000-0000000000{todo}")).unwrap();
+        w.admin(json!([
+            ["add-triple", todo, w.ids.todos_id, todo],
+            ["add-triple", owner, w.ids.owners_id, owner]
+        ]))
+        .await;
+        let steps = json!([["add-triple", todo, w.ids.todos_owner, owner]]);
+        let cases = one_end
+            .iter()
+            .map(|rule| (*rule, one))
+            .chain(both_ends.iter().map(|rule| (*rule, both)))
+            .chain([(nine.as_str(), ["todos", "p3"])]);
+        for (rule, args) in cases {
+            let e = w.fails(link_rule(rule), steps.clone()).await;
+            assert_eq!(e.error_type, "record-not-found", "{todo} {rule}");
+            assert_eq!(e.hint.unwrap()["args"], json!(args), "{todo} {rule}");
+        }
+        // the refs of two checks are fetched together
+        let mut rules = link_rule("linkedData.ref('beta.x') == []");
+        rules["owners"] = json!({"allow": {"link": {
+            "todos": "linkedData.ref('zeta.x') == [] && linkedData.ref('alpha.x') == []"
+        }}});
+        let e = w.fails(rules, steps).await;
+        assert_eq!(e.hint.unwrap()["args"], json!(both), "{todo} two checks");
+    }
+}
+
 /// The delete rule of an entity that doesn't exist reads nulls.
 #[tokio::test]
 async fn deleting_a_missing_entity_reads_nulls() {

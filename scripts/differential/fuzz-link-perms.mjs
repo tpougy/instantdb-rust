@@ -422,6 +422,26 @@ for (const [name, rule] of Object.entries({
 })) {
   world(`error/fwd-${name}`, T({ link: { project: rule }, unlink: { project: rule } }), ERROR_OPS());
 }
+// several refs whose paths name no attr: the reply names the one legacy fetches
+// first, in the order of a Clojure set of {eid, etype, path-str} maps. That
+// depends on the entity ids, which start with the run's app id, so one
+// transaction only tells two orders apart some of the time: every pair of
+// ends gets its turn
+const REF_ORDER_OPS = () =>
+  [["t1", "t2"], ["t1", "t3"], ["t2", "t1"], ["t2", "t3"], ["t3", "t1"], ["t3", "t2"]].map(([a, b], i) =>
+    tx([unlink(a, "parent", b)], { via: i % 2 ? "http" : "ws" }),
+  );
+const noRefs = (...refs) => refs.map(([root, path]) => `${root}.ref('${path}') == []`).join(" && ");
+for (const [name, unlinkRules] of Object.entries({
+  "one-rule": { parent: noRefs(["linkedData", "watchers.title"], ["linkedData", "tasks.title"]) },
+  "both-ends": { parent: noRefs(["data", "nope1.x"], ["linkedData", "nope2.x"], ["data", "project.name"], ["data", "nope3.x"], ["linkedData", "nope4.x"]) },
+  // the rules of the two sides of a self link are fetched together
+  "two-checks": { parent: noRefs(["linkedData", "watchers.title"]), $default: noRefs(["linkedData", "tasks.title"]) },
+  // legacy groups the refs by path in a map, which is a hash map past 8 entries
+  "nine-paths": { parent: noRefs(...Array.from({ length: 9 }, (_, i) => ["linkedData", `nope${i}.x`])) },
+})) {
+  world(`error/ref-missing-attr-order-${name}`, T({ unlink: unlinkRules }), REF_ORDER_OPS());
+}
 world("error/rev-div-zero", P({ link: { tasks: "1 / 0 == 1" }, unlink: { tasks: "1 / 0 == 1" } }), ERROR_OPS());
 world("error/beats-denial", { ...T({ update: "false", link: { project: "1 / 0 == 1" } }) }, [
   tx([up("t2", { title: "x" }), link("t2", "project", "p1")]),
