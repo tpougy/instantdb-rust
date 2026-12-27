@@ -2301,6 +2301,8 @@ impl<'a> PermsFilter<'a> {
         for form in &mut result.forms {
             // the cursors come from the first and last rows whose cursor
             // triple is viewable; has-next / has-previous stay as computed
+            // before filtering, on purpose: legacy's permissioned-node does
+            // the same (docs/PARITY.md, view rules on a paginated query)
             if let Some(pi) = form.page_info.as_mut() {
                 let viewable: Vec<_> = pi
                     .rows

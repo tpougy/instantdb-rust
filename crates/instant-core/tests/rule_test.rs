@@ -1639,6 +1639,75 @@ async fn field_rule_on_the_order_attr_drops_the_page_row() {
     assert!(eids.contains(&c) && eids.contains(&b));
 }
 
+/// Issue #188: has-next-page / has-previous-page are computed before view
+/// rules filter the page and stay that way, like legacy (instaql.clj
+/// permissioned-node), so a short or empty page can still report more rows.
+#[tokio::test]
+async fn page_flags_ignore_view_rules() {
+    let pool = pool().await;
+    let app = mk_app(&pool).await;
+    let (schema, ids) = todo_schema_steps();
+    transact_json(&pool, app, schema).await.unwrap();
+    set_rules(
+        &pool,
+        app,
+        json!({"todos": {"allow": {"view": "data.title == 'mine'"}}}),
+    )
+    .await;
+    // one transaction per todo: the default order is by creation time
+    for title in ["theirs", "theirs", "mine", "theirs"] {
+        let e = Uuid::new_v4();
+        transact_json(
+            &pool,
+            app,
+            json!([
+                ["add-triple", e, ids.todos_id, e],
+                ["add-triple", e, ids.todos_title, title]
+            ]),
+        )
+        .await
+        .unwrap();
+    }
+    let auth = AuthCtx::default();
+
+    // (page options, viewable rows on the page, has next, has previous)
+    for (opts, rows, next, prev) in [
+        // only hidden rows match: an empty page that has more
+        (
+            json!({"where": {"title": "theirs"}, "first": 1}),
+            0,
+            true,
+            false,
+        ),
+        (
+            json!({"where": {"title": "theirs"}, "last": 1}),
+            0,
+            false,
+            true,
+        ),
+        // a short page
+        (json!({"first": 3}), 1, true, false),
+        (json!({"last": 2}), 1, false, true),
+        // nothing matches at all
+        (
+            json!({"where": {"title": "nobody"}, "first": 1}),
+            0,
+            false,
+            false,
+        ),
+    ] {
+        let res = run_filtered(&pool, app, &auth, json!({"todos": {"$": opts}})).await;
+        let form = &res.forms[0];
+        assert_eq!(form.entities.len(), rows, "{opts}");
+        let pi = form.page_info.as_ref().unwrap();
+        assert_eq!(
+            (pi.has_next_page, pi.has_previous_page),
+            (next, prev),
+            "{opts}"
+        );
+    }
+}
+
 /// A `fields` projection that leaves out the order attr does not fetch it
 /// with the entity (instaql.clj etype-attr-ids): the order value reaches the
 /// client only as the page triple of the entity's root join row (datalog.clj
