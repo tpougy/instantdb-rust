@@ -853,6 +853,32 @@ export async function socketQuery(conn, q, { keep = false, timeout = 8000 } = {}
   }
 }
 
+// Wait until the held subscriptions reflect every write the battery saw
+// committed. The writes run on another session (or over HTTP), so a silent
+// subscription socket alone says nothing: with no write for a while it has
+// been quiet long before the last one commits, and its refresh is still on
+// the way (core fuzz seed 137220, scheduled run 52034379717: the last two
+// writes came 880ms after the socket's last frame, so the 700ms quiet window
+// had passed already and the subscriptions were read 40ms before the refresh
+// was sent). The plan puts a write that changes a held result last before the
+// `sub-final` probes, so a refresh-ok at or past its tx always comes; the
+// quiet window then covers a refresh still under way. One that does not come
+// by the deadline is a lost refresh: the state is compared as it is, and a
+// session behind its server's own fresh read fails the battery.
+export async function settleSubs(conn, { quietMs = 700, maxMs = BARRIER_DEADLINE_MS } = {}) {
+  const { barrier } = conn;
+  const { minTx } = barrier;
+  if (conn.settledTx !== minTx) {
+    conn.settledTx = minTx;
+    try {
+      await conn.waitFor((f) => f.op === "refresh-ok" && f["processed-tx-id"] >= minTx, maxMs, 0);
+    } catch {
+      barrier.expired.push(`${barrier.label} (no refresh at tx ${minTx}) still behind after ${maxMs}ms`);
+    }
+  }
+  await settle([conn], quietMs, 15000);
+}
+
 // The last result a live subscription received: its add-query-ok or the
 // latest refresh-ok computation for the same query.
 function settledResult(conn, q) {
@@ -936,7 +962,7 @@ export async function runValueEdges(serverName, target, adminToken, plan) {
     else if (st.k === "sub-open") out[i] = await socketQuery(subConn, st.q, { keep: true });
     else if (st.k === "hostile") hostile.push(i);
     else if (st.k === "sub-final") {
-      await settle([subConn], 700, 15000);
+      await settleSubs(subConn);
       const settled = settledResult(subConn, st.q);
       out[i] = { settled };
     }
