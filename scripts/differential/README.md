@@ -496,8 +496,9 @@ rotation doesn't run it twice).
   cache, so a read right after it can get the cached pre-write page; this
   server's watermark is `max(tx-id)` and never lags); every seed ends with an
   admin write just before the final read of sub 0's query. The settled
-  subscriptions are read once their socket has a refresh at that write's tx
-  (`settleSubs`; a quiet socket alone can predate the write, seed 137220).
+  subscriptions are read a quiet window after that write, a longer one if their
+  socket got no refresh at its tx (`settleSubs`; a quiet socket alone can
+  predate the write, seed 137220).
   Each settled subscription must equal a
   fresh query of it and the same page asked one row longer (a query no
   session asked before, so no server cache can answer it). Named

@@ -94,58 +94,48 @@ console.log("value-edges: a query legacy's refresh registered again is removed a
 // --- settleSubs -------------------------------------------------------------
 
 // A subscription socket whose last frame came `quietFor` ms ago and which
-// receives `later` ([delay ms, frame]) from now on.
+// receives `later` ([delay ms, frame]) from now on; the last write, `minTx`,
+// was answered just now.
 function subSocket(frames, later, { minTx, quietFor = 5000 }) {
   let lastFrameAt = Date.now() - quietFor;
-  const waiters = [];
-  const conn = {
-    frames,
-    barrier: { minTx, label: "probe 322 (sub 0 settled)", expired: [] },
-    quietSince: () => Date.now() - lastFrameAt,
-    waitFor: (pred, timeout, from) =>
-      new Promise((resolve, reject) => {
-        const seen = frames.slice(from).find(pred);
-        if (seen) return resolve(seen);
-        const t = setTimeout(() => reject(new Error("timeout")), timeout);
-        waiters.push((f) => pred(f) && (clearTimeout(t), resolve(f)));
-      }),
-  };
   for (const [ms, f] of later) {
     setTimeout(() => {
       frames.push(f);
       lastFrameAt = Date.now();
-      for (const w of waiters) w(f);
     }, ms);
   }
-  return conn;
+  return { frames, barrier: { minTx, wroteAt: Date.now() }, quietSince: () => Date.now() - lastFrameAt };
 }
 const refresh = (tx) => ({ op: "refresh-ok", "processed-tx-id": tx });
+const timed = async (c, opts) => {
+  const started = Date.now();
+  await settleSubs(c, opts);
+  return Date.now() - started;
+};
 
 {
   // seed 137220: the socket was silent for longer than the quiet window when
-  // the last two writes committed, and their refreshes are still to come
-  const c = subSocket([refresh(2958)], [[60, refresh(2961)], [120, refresh(2962)]], { minTx: 2962, quietFor: 880 });
-  await settleSubs(c, { quietMs: 50 });
+  // the last two writes committed, and their refreshes are still to come,
+  // the first one later than the short window
+  const c = subSocket([refresh(2958)], [[150, refresh(2961)], [200, refresh(2962)]], { minTx: 2962, quietFor: 880 });
+  await timed(c, { quietMs: 50, unseenMs: 1000 });
   assert.equal(c.frames.at(-1)["processed-tx-id"], 2962);
-  assert.equal(c.barrier.expired.length, 0);
 }
 {
-  // a refresh batch still under way past the barrier is covered by the window
+  // a refresh still under way past the last write's is covered by the window
   const c = subSocket([], [[10, refresh(8)], [40, refresh(9)]], { minTx: 7 });
-  await settleSubs(c, { quietMs: 200 });
+  await timed(c, { quietMs: 200, unseenMs: 5000 });
   assert.equal(c.frames.length, 2);
 }
 {
-  // a refresh that never comes is given up on once, not per subscription, and
-  // an add-query-ok at that tx (another query's answer) is not a refresh
+  // no frame for the last write (the refresh before it carried its data, or it
+  // was lost): the longer window, from the write, and not once per
+  // subscription. An add-query-ok at that tx is not a refresh.
   const c = subSocket([refresh(4), { op: "add-query-ok", "processed-tx-id": 5 }], [], { minTx: 5 });
-  const started = Date.now();
-  await settleSubs(c, { quietMs: 10, maxMs: 100 });
-  assert.ok(Date.now() - started >= 95, "waited for the deadline");
-  await settleSubs(c, { quietMs: 10, maxMs: 60000 });
-  assert.equal(c.barrier.expired.length, 1);
+  assert.ok((await timed(c, { quietMs: 10, unseenMs: 300 })) >= 290, "waited for the longer window");
+  assert.ok((await timed(c, { quietMs: 10, unseenMs: 300 })) < 200, "the window has passed already");
 }
-console.log("value-edges: held subscriptions are read once a refresh at the last write's tx arrived");
+console.log("value-edges: held subscriptions are read a quiet window after the last write, a longer one until its refresh is seen");
 
 // --- legacy-unsent-zero-on-stale-page ---------------------------------------
 
