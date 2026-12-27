@@ -495,8 +495,11 @@ rotation doesn't run it twice).
   `/admin/transact` answers before its invalidator evicts the shared query
   cache, so a read right after it can get the cached pre-write page; this
   server's watermark is `max(tx-id)` and never lags); every seed ends with an
-  admin write just before the final read of sub 0's query. Each settled
-  subscription must equal a
+  admin write just before the final read of sub 0's query. The settled
+  subscriptions are read a quiet window after that write, a longer one if their
+  socket got no refresh at its tx (`settleSubs`; a quiet socket alone can
+  predate the write, seed 137220).
+  Each settled subscription must equal a
   fresh query of it and the same page asked one row longer (a query no
   session asked before, so no server cache can answer it). Named
   exceptions (`VALUE_EXCEPTIONS`, docs/PARITY.md) cover only the deliberate
@@ -522,10 +525,10 @@ rotation doesn't run it twice).
   subscription report also prints what legacy's own fresh and uncached reads
   hold.
   `node fuzz.mjs <app> <app> <token> [seed] [rounds]`. Every PR and push
-  runs fifty-one seeds at 400 rounds (42, 99, the nightly's original 1-10
+  runs fifty-two seeds at 400 rounds (42, 99, the nightly's original 1-10
   and the regression seeds 31201, 31255, 31299, 31586, 31642, 32047, 32063,
   32139, 32141, 32446, the value-edge `$in` seeds 32741, 32747, 32755,
-  32756, 32758 and 32759, 128235, 128258, 128362, 128465 and 129233, and the value-edge seeds 130167, 130175, 130199, 130211, 130234, 130235, 130445, 130457, 130463 and 131581, and 131903, 131915, 131924, 132259, 132263, 132410, 134286 and 135073); the nightly (`schedule` in ci.yml, or a manual run with
+  32756, 32758 and 32759, 128235, 128258, 128362, 128465 and 129233, and the value-edge seeds 130167, 130175, 130199, 130211, 130234, 130235, 130445, 130457, 130463 and 131581, and 131903, 131915, 131924, 132259, 132263, 132410, 134286, 135073 and 137220); the nightly (`schedule` in ci.yml, or a manual run with
   the `nightly` input) runs the same seeds at 400 rounds plus 40 fresh seeds
   (`FUZZ_FRESH_SEEDS` `fuzz:40`, see "Scheduled runs and fresh seeds").
   `run.sh` runs every seed and lists the failing ones at the end.
@@ -838,7 +841,10 @@ rotation doesn't run it twice).
   `fields` query re-reads result entities for its rules in separate
   statements, so a delete in between fails the view rule with
   `OVERLOAD_NOT_FOUND` and legacy drops the query from the session (nightly
-  seed 104830). That legacy refresh error alone is excused through
+  seed 104830), or, when an assertion of legacy's non-prod query cache trips
+  on the same read first, the refresh answers a typeless 500 (same seed, run
+  52051585645; recognised only when the frame's original event lists a
+  `fields` query). Those legacy refresh errors alone are excused through
   `legacyCancelledRefresh`'s conditions with `isLegacyPreloadRaceRefreshError`
   (lib.mjs, pinned by `cancelled-refresh.test.mjs`). Session states and fresh
   probes are compared for staleness in the same url-shape-stripped view as the
@@ -1225,7 +1231,7 @@ rotation doesn't run it twice).
   A check legacy lists twice because its program cache evicted the rule
   mid-transaction is folded and counted ("legacy repeats").
   `node fuzz-link-perms.mjs <app> <app> <token> [seed] [worlds]`; seeds
-  901, 106435 and 106445 with 30 generated worlds per PR
+  901, 106435, 106445 and 106506 with 30 generated worlds per PR
   (`FUZZ_LINKPERMS_SEEDS` / `FUZZ_LINKPERMS_ROUNDS`), those plus seven fresh
   seeds with 90 nightly;
   `ONLY=<regex>` narrows to matching world names, `DUMP=1` prints every

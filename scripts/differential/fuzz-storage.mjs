@@ -855,6 +855,7 @@ async function runOn(serverName, plan) {
         } else if (m.op === "error" && m["original-event"]?.op === "refresh") {
           const e = errSocket(m);
           Object.defineProperty(e, "heldKeys", { value: [...new Set([...subs[s].keys(), ...heldSince[s]])], enumerable: false });
+          Object.defineProperty(e, "refreshedQueries", { value: m["original-event"]["instaql-queries"] ?? [], enumerable: false });
           refreshErrors[s].push(e);
         }
       }
@@ -1273,8 +1274,9 @@ for (let i = 0; i < n; i++) {
     console.log(`legacy session state was stale at ${p}; a fresh legacy probe agreed with rust`);
     continue;
   }
-  // A legacy view rule that failed on an entity deleted between its query and
-  // the `fields` preload (lib.mjs isLegacyPreloadRaceRefreshError); legacy
+  // A legacy view check that failed on an entity deleted between its query
+  // and the `fields` preload, with the rule's own error or the typeless 500 of
+  // legacy's cache assertion (lib.mjs isLegacyPreloadRaceRefreshError); legacy
   // then drops the query, so later checkpoints are plain stale sessions.
   if (
     legacyCancelledRefresh(
@@ -1288,7 +1290,7 @@ for (let i = 0; i < n; i++) {
     )
   ) {
     preloadRace++;
-    console.log(`legacy refresh failed a view rule on an entity deleted under its fields preload at ${p}; rust and both fresh probes agree`);
+    console.log(`legacy refresh failed a view check on an entity deleted under its fields preload at ${p}; rust and both fresh probes agree`);
     continue;
   }
   const verdict = allowlist.check(p, lv, rv);

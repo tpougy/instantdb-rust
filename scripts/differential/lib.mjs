@@ -1555,6 +1555,28 @@ export function legacyCancelledRefresh(l, r, lf, rf, messageOf, sessions, excusa
 // conditions: rust has no such error, rust's session equals its fresh probes,
 // and legacy's own fresh probe explains every subscription that differs (a
 // rule that really fails on current data fails legacy's fresh probe too).
+//
+// The same race has a second face. The fallback read of the deleted entity
+// goes through send-query-single, whose result carries no `:sql-byte-len`
+// (send-query-nested's does), and outside prod (`config/prod?`, the mode of
+// the harness's legacy image) the datalog cache's weigher asserts on it
+// (reactive/store.clj datalog-query-byte-len). When the read is done before
+// the cache has registered it, Caffeine weighs it on the caller's thread and
+// the AssertionError replaces the rule's failure: handle-uncaught-err answers
+// a typeless 500 "Yikes". Storagefuzz seed 104830 again (push run 52051585645,
+// periodic-50). A legacy-only loop of uploads and deletes under that
+// subscription (run 52070242795) gave 468 of the 400s and 7 of the 500s, and
+// legacy's log has this assertion, thrown from entity-map in the view check,
+// behind each of the 7.
+//
+// The typeless 500 names no rule, so it is excused on other evidence: the
+// queries that refresh was recomputing (the frame's original-event
+// `instaql-queries`, which the layer stamps as `refreshedQueries`) include one
+// with a `fields` projection on a top-level form. Without the stamp, or with
+// no such query among them, it is not recognised.
+const LEGACY_YIKES = "Yikes, something broke on our end! Sorry about that.";
+const hasTopLevelFields = (q) =>
+  !!q && typeof q === "object" && !Array.isArray(q) && Object.entries(q).some(([k, form]) => !k.startsWith("$$") && Array.isArray(form?.$?.fields));
 const queryHasFieldsOn = (q, etype) => {
   if (!q || typeof q !== "object" || Array.isArray(q)) return false;
   for (const [k, form] of Object.entries(q)) {
@@ -1565,6 +1587,9 @@ const queryHasFieldsOn = (q, etype) => {
   return false;
 };
 export function isLegacyPreloadRaceRefreshError(err, sessionState) {
+  if (err && (err.type ?? null) === null && err.status === 500 && err.message === LEGACY_YIKES && (err.hint ?? null) === null) {
+    return (err.refreshedQueries ?? []).some(hasTopLevelFields);
+  }
   if (!err || err.type !== "permission-evaluation-failed" || err.status !== 400) return false;
   const rule = err.hint?.rule;
   if (!Array.isArray(rule) || rule.length !== 2 || rule[1] !== "view") return false;

@@ -162,8 +162,38 @@ for (const e of [
 ]) {
   assert.equal(isLegacyPreloadRaceRefreshError(e, { subs: { [FILES_FIELDS]: NEW_F } }), false, `${e.type} ${e.status} ${JSON.stringify(e.hint)}`);
 }
-// this predicate does not excuse the cancelled-computation shapes
-assert.equal(preloadCheck(storageCheckpoint({ USER: { refreshErrors: [err(null, 500, YIKES)] } }), storageCheckpoint()), false);
+// the race's other face (seed 104830 again, push run 52051585645): the read of
+// the deleted entity trips an assertion in legacy's cache weigher and the
+// refresh answers a typeless 500. Only for a refresh that was recomputing a
+// `fields` query, by the frame's own original event.
+const yikes = (refreshed, over = {}) => {
+  const e = { status: 500, type: null, message: YIKES, hint: null, ...over };
+  if (refreshed) Object.defineProperty(e, "refreshedQueries", { value: refreshed, enumerable: false });
+  return e;
+};
+const USER_FAILED = (e, subs = { [FILES_FIELDS]: OLD_F }) => storageCheckpoint({ USER: { subs, refreshErrors: [e] } });
+const F = JSON.parse(FILES_FIELDS), ALL = JSON.parse(FILES_ALL);
+assert.equal(preloadCheck(USER_FAILED(yikes([F])), storageCheckpoint()), true, "run 52051585645 shape is excused");
+assert.equal(preloadCheck(USER_FAILED(yikes([ALL, F]), { [FILES_FIELDS]: NEW_F }), storageCheckpoint()), true, "beside another query");
+// the session holds a `fields` query, but this refresh was not recomputing it
+for (const [what, e] of [
+  ["no original event", yikes(null)],
+  ["nothing refreshed", yikes([])],
+  ["no fields query refreshed", yikes([ALL])],
+  ["nested link fields form", yikes([JSON.parse(LINKED_FIELDS)])],
+  ["another message", yikes([F], { message: "Something else broke" })],
+  ["another status", yikes([F], { status: 503 })],
+  ["a typed error", yikes([F], { type: "sql-exception" })],
+  ["a hint", yikes([F], { hint: { a: 1 } })],
+]) {
+  assert.equal(preloadCheck(USER_FAILED(e), storageCheckpoint()), false, what);
+}
+// the same conditions on everything else apply to it
+assert.equal(preloadCheck(storageCheckpoint(), USER_FAILED(yikes([F]))), false, "rust's own typeless 500");
+assert.equal(preloadCheck(USER_FAILED(yikes([F])), USER_FAILED(yikes([F], { message: "x" }), { [FILES_FIELDS]: NEW_F })), false, "a rust error beside it");
+assert.equal(preloadCheck(USER_FAILED(yikes([F])), storageCheckpoint(), storageProbes({ USER: OLD_F })), false, "legacy's fresh probe still differs");
+assert.equal(preloadCheck(USER_FAILED(yikes([F])), storageCheckpoint(), storageProbes(), storageProbes({ USER: OLD_F })), false, "rust's session differs from its probe");
+console.log("cancelled-refresh: the fields-preload race's typeless 500 is excused only when that refresh recomputed a fields query");
 // rust failing the rule too is a real failure
 assert.equal(preloadCheck(raced, storageCheckpoint({ USER: { refreshErrors: [preloadErr()] } })), false, "rust error kept");
 // legacy's own fresh probe disagrees with rust (the rule fails on current data)

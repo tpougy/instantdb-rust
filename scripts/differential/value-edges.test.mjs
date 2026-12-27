@@ -3,10 +3,11 @@
 // legacy defects on one live page (core fuzz seed 132410), both from scheduled
 // run 49764685297; and which date `$in` lists the legacy-date-in-list-iso
 // exception reads as unreadable for legacy (core fuzz seed 135073, scheduled
-// run 51383941407).
+// run 51383941407); and the barrier its held subscriptions wait on (core fuzz
+// seed 137220, scheduled run 52034379717).
 import assert from "node:assert/strict";
 import { RAW_FRAME } from "./lib.mjs";
-import { VALUE_NS, compareValueEdges, proj, losslessParse, raw, socketQuery } from "./value-edges.mjs";
+import { VALUE_NS, compareValueEdges, proj, losslessParse, raw, settleSubs, socketQuery } from "./value-edges.mjs";
 
 // --- socketQuery ------------------------------------------------------------
 
@@ -89,6 +90,52 @@ for (const stalled of [{ at: 3, minTx: 5 }, { at: 4, minTx: 4 }]) {
   assert.deepEqual(c.sent, ["add-query", "add-query"]);
 }
 console.log("value-edges: a query legacy's refresh registered again is removed and asked again; other add-query-exists still fail");
+
+// --- settleSubs -------------------------------------------------------------
+
+// A subscription socket whose last frame came `quietFor` ms ago and which
+// receives `later` ([delay ms, frame]) from now on; the last write, `minTx`,
+// was answered just now.
+function subSocket(frames, later, { minTx, quietFor = 5000 }) {
+  let lastFrameAt = Date.now() - quietFor;
+  for (const [ms, f] of later) {
+    setTimeout(() => {
+      frames.push(f);
+      lastFrameAt = Date.now();
+    }, ms);
+  }
+  return { frames, barrier: { minTx, wroteAt: Date.now() }, quietSince: () => Date.now() - lastFrameAt };
+}
+const refresh = (tx) => ({ op: "refresh-ok", "processed-tx-id": tx });
+const timed = async (c, opts) => {
+  const started = Date.now();
+  await settleSubs(c, opts);
+  return Date.now() - started;
+};
+
+{
+  // seed 137220: the socket was silent for longer than the quiet window when
+  // the last two writes committed, and their refreshes are still to come,
+  // the first one later than the short window
+  const c = subSocket([refresh(2958)], [[150, refresh(2961)], [200, refresh(2962)]], { minTx: 2962, quietFor: 880 });
+  await timed(c, { quietMs: 50, unseenMs: 1000 });
+  assert.equal(c.frames.at(-1)["processed-tx-id"], 2962);
+}
+{
+  // a refresh still under way past the last write's is covered by the window
+  const c = subSocket([], [[10, refresh(8)], [40, refresh(9)]], { minTx: 7 });
+  await timed(c, { quietMs: 200, unseenMs: 5000 });
+  assert.equal(c.frames.length, 2);
+}
+{
+  // no frame for the last write (the refresh before it carried its data, or it
+  // was lost): the longer window, from the write, and not once per
+  // subscription. An add-query-ok at that tx is not a refresh.
+  const c = subSocket([refresh(4), { op: "add-query-ok", "processed-tx-id": 5 }], [], { minTx: 5 });
+  assert.ok((await timed(c, { quietMs: 10, unseenMs: 300 })) >= 290, "waited for the longer window");
+  assert.ok((await timed(c, { quietMs: 10, unseenMs: 300 })) < 200, "the window has passed already");
+}
+console.log("value-edges: held subscriptions are read a quiet window after the last write, a longer one until its refresh is seen");
 
 // --- legacy-unsent-zero-on-stale-page ---------------------------------------
 

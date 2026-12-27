@@ -23,7 +23,7 @@
 // pools with its own PRNG stream (so the main script's trajectory is
 // untouched). Ids are all precomputed when the plan is built.
 
-import { canon, connect, isFixedId, RAW_FRAME as RAW, settle, uuid } from "./lib.mjs";
+import { canon, connect, isFixedId, RAW_FRAME as RAW, uuid } from "./lib.mjs";
 import { skippedByTruncatedCursor } from "./fuzz-exceptions.mjs";
 
 // ---------------------------------------------------------------------------
@@ -773,6 +773,8 @@ const BARRIER_STALLED_MS = 500;
 function readBarrier() {
   return {
     minTx: 0,
+    // when the last write was answered (settleSubs)
+    wroteAt: 0,
     reasked: 0,
     // queries legacy still held after their remove-query-ok (socketQuery)
     reregistered: 0,
@@ -783,6 +785,7 @@ function readBarrier() {
     // { at, minTx } of the last read that ran into its deadline
     stalled: null,
     wrote(txId) {
+      this.wroteAt = Date.now();
       const n = txId instanceof LNum ? Number(txId.src) : Number(txId);
       if (Number.isFinite(n) && n > this.minTx) this.minTx = n;
     },
@@ -850,6 +853,34 @@ export async function socketQuery(conn, q, { keep = false, timeout = 8000 } = {}
       continue;
     }
     return { result: projectSocketResult(rawOf(m).result) };
+  }
+}
+
+// Wait until the held subscriptions reflect every write the battery saw
+// committed. The writes run on another session (or over HTTP), so a silent
+// subscription socket alone says nothing: with no write for a while it has
+// been quiet long before the last one commits, and its refresh is still on
+// the way (core fuzz seed 137220, scheduled run 52034379717: the last two
+// writes came 880ms after the socket's last frame, so the 700ms quiet window
+// had passed already and the subscriptions were read 40ms before the refresh
+// was sent). The window therefore counts from the last write or the last
+// frame, whichever is later.
+//
+// A refresh-ok at or past the last write's tx says the write was handled, and
+// the short window then covers a refresh still under way. It need not come: a
+// refresh for the write before can start after the last one committed and
+// carry its data already, so the last tx's own refresh changes nothing and
+// neither server sends a frame for it. Without it the window is the longer
+// one. A refresh that was lost, or is later than that, leaves the session
+// behind its server's own fresh read, which fails the battery.
+export async function settleSubs(conn, { quietMs = 700, unseenMs = 3000, maxMs = 15000 } = {}) {
+  const { minTx, wroteAt } = conn.barrier;
+  const start = Date.now();
+  while (Date.now() - start <= maxMs) {
+    const quiet = Math.min(conn.quietSince(), Date.now() - wroteAt);
+    const seen = conn.frames.some((f) => f.op === "refresh-ok" && f["processed-tx-id"] >= minTx);
+    if (quiet >= (seen ? quietMs : unseenMs)) return;
+    await new Promise((r) => setTimeout(r, Math.min(50, quietMs)));
   }
 }
 
@@ -936,7 +967,7 @@ export async function runValueEdges(serverName, target, adminToken, plan) {
     else if (st.k === "sub-open") out[i] = await socketQuery(subConn, st.q, { keep: true });
     else if (st.k === "hostile") hostile.push(i);
     else if (st.k === "sub-final") {
-      await settle([subConn], 700, 15000);
+      await settleSubs(subConn);
       const settled = settledResult(subConn, st.q);
       out[i] = { settled };
     }
