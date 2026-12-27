@@ -310,8 +310,42 @@ pub async fn run_query_full(
         q,
         rules,
         instaql::QueryOptions::default(),
+        None,
     )
     .await
+}
+
+/// [`run_query_full`] for the perms-check sandbox: the filtered result and the
+/// checks it was filtered by, both under `rules` (None: the saved rules), like
+/// legacy's permissioned-query-check (instaql.clj:2270-2307).
+pub async fn run_query_checked(
+    state: &AppState,
+    app_id: Uuid,
+    attrs: &AttrMap,
+    perms: &PermsCtx,
+    q: &Value,
+    rules: Option<&Rules>,
+) -> Result<(QueryResult, Vec<Value>)> {
+    let mut checks = vec![];
+    let outcome = run_query_full_with_options(
+        state,
+        app_id,
+        attrs,
+        perms,
+        q,
+        rules,
+        instaql::QueryOptions::default(),
+        Some(&mut checks),
+    )
+    .await?;
+    // a `$files` record shows its download url (transform-$files-result)
+    for check in checks.iter_mut().filter(|c| c["entity"] == "$files") {
+        if let Some(loc) = check["record"]["location-id"].as_str() {
+            let url = crate::storage::download_url(state, app_id, loc);
+            check["record"]["url"] = json!(url);
+        }
+    }
+    Ok((outcome.result, checks))
 }
 
 /// Refresh-path variant of [`run_query_full`]: an id-less entity reached
@@ -342,6 +376,7 @@ pub async fn run_refresh_query_full(
             include_idless: true,
             idless_scalar_only: true,
         },
+        None,
     )
     .await
 }
@@ -355,6 +390,7 @@ async fn run_query_full_with_options(
     q: &Value,
     rules: Option<&Rules>,
     opts: instaql::QueryOptions,
+    checks: Option<&mut Vec<Value>>,
 ) -> Result<QueryOutcome> {
     let started = std::time::Instant::now();
     let rule_params = q.get("$$ruleParams").cloned();
@@ -405,13 +441,14 @@ async fn run_query_full_with_options(
         // the query and a write elsewhere doesn't (issue #59).
         let mut lookups = instant_core::topics::LookupTopics::default();
         filter
-            .filter_with_forms_tracked(
+            .filter_with_checks(
                 &mut tx,
                 app_id,
                 attrs,
                 &mut result,
                 parsed_forms.as_deref().unwrap_or(&[]),
                 Some(&mut lookups),
+                checks,
             )
             .await?;
         topics.merge_lookups(lookups);

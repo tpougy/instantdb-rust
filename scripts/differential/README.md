@@ -147,7 +147,7 @@ rotation doesn't run it twice).
   pushes) diverges from legacy on every update instead of only on a busy
   table (issue #129). The file's header has the `psql` line to attach it to a
   local run's database.
-- `replay.mjs` — 38-step scenario across init, schemaless transacts, queries
+- `replay.mjs` — 39-step scenario across init, schemaless transacts, queries
   (nested/paginated/cursor round-trip/aggregate), typed-attr query breadth
   ($gt/$lt/$like/$ilike/$in/$not/$isNull/or/and, typed ordering, offset,
   last, fields projection, dot-paths), authed sessions + permissions (real
@@ -177,7 +177,11 @@ rotation doesn't run it twice).
   view / field rules, step 37 a refresh whose view rule's
   `rateLimit` runs dry (the session's error frame, the unsubscribed query),
   step 38 `data.ref` path multiplicity on converging paths under `size()`
-  view rules (repeated owners and terminal blob values, issue #97).
+  view rules (repeated owners and terminal blob values, issue #97), step 39
+  `debugQuery` / `debugTransact` under `rules-override` (issue #191): saved
+  and overriding rules that disagree, linked and where-matched entities, field
+  rules, pages, projections, `$rateLimits`, with `check-results` and `result`
+  compared whole.
   `inferred-types` on
   attrs is compared for real (it used to be normalized away). Frames are folded into the
   **client-visible projection** (exactly what `Reactor.js`/`SyncTable.ts`/

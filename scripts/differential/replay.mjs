@@ -1861,6 +1861,88 @@ function buildScenario() {
         await guestQuery({ todos: { $: { where: { id: ids.refconvT1 } } } });
       },
     },
+    {
+      // the perms-check sandbox under `rules-override` (issue #191): legacy
+      // (admin/routes.clj:220-249, instaql.clj permissioned-query-check)
+      // filters `result` by the same evaluation `check-results` lists. Every
+      // check is compared whole (record, program, raw result), linked and
+      // where-matched entities included. Lists are compared as sets: legacy
+      // lists checks in hash map order.
+      name: "39-debug-rules-override",
+      run: async (env) => {
+        env.conns.HTTP = env.conns.HTTP ?? httpConn(`${env.serverName}:HTTP`);
+        const allow = (view, rest = {}) => ({ allow: { view, update: view }, ...rest });
+        // both saved verdicts at once: `lists` is hidden, `owners` visible
+        const saved = { lists: allow("false"), owners: allow("true"), todos: allow("true") };
+        psql(env.db, `UPDATE rules SET code = code || $rules$${JSON.stringify(saved)}$rules$::jsonb WHERE app_id = '${env.appId}'`);
+        await sleep(RULES_SETTLE_MS);
+        const asSets = (v) => {
+          if (Array.isArray(v)) return v.map(asSets).sort((a, b) => (canon(a) < canon(b) ? -1 : 1));
+          if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, asSets(x)]));
+          return v;
+        };
+        const post = async (name, route, body, pick) => {
+          const res = await fetch(`${env.url}${route}`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "app-id": env.appId, authorization: `Bearer ${adminToken}`, "as-guest": "true" },
+            body: JSON.stringify(body),
+          });
+          const b = await res.json().catch(() => null);
+          env.conns.HTTP.record({ name, status: res.status, type: b?.type ?? null, message: b?.message ?? null, answer: res.status === 200 ? asSets(normalize(pick(b))) : null });
+          return res.status === 200 ? b : null;
+        };
+        const override = (rules) => (rules === undefined ? {} : { "rules-override": rules });
+        const debugQuery = (name, query, rules) =>
+          post(name, "/admin/query_perms_check", { query, ...override(rules) }, (b) => ({ checks: b["check-results"], result: b.result }));
+        const debugTransact = (name, steps, rules) =>
+          post(name, "/admin/transact_perms_check", { steps, ...override(rules) }, (b) => ({ checks: b["check-results"], allOk: b["all-checks-ok?"], committed: b["committed?"] }));
+
+        // saved false / true x override none / true / false, for both routes
+        const LISTS = { $: { where: { id: { $in: [ids.refconvL1, ids.refconvL2] } } } };
+        const OWNERS = { $: { where: { id: { $in: [ids.refconvA, ids.refconvB, ids.refconvC] } } } };
+        for (const [ns, form, size, step, savedView] of [
+          ["lists", LISTS, 2, ["update", "lists", ids.refconvL1, { name: "x" }], false],
+          ["owners", OWNERS, 3, ["update", "owners", ids.refconvA, { name: "x" }], true],
+        ]) {
+          for (const over of [undefined, "true", "false"]) {
+            const rules = over && { [ns]: allow(over) };
+            const label = `${ns} saved=${savedView} override=${over ?? "none"}`;
+            const b = await debugQuery(`debugQuery ${label}`, { [ns]: form }, rules);
+            // equal answers on both servers are not enough: pin the verdict,
+            // so a rule that never reached a server can't pass
+            const want = over ? over === "true" : savedView;
+            const seen = [b?.["check-results"]?.map((c) => c.check), b?.result?.[ns]?.length];
+            const pinned = [Array(size).fill(want), want ? size : 0];
+            if (canon(seen) !== canon(pinned)) throw new Error(`${label}: want ${canon(pinned)}, got ${canon(seen)}`);
+            await debugTransact(`debugTransact ${label}`, [step], rules);
+          }
+        }
+
+        // linked entities, both directions, with a field rule
+        const nested = {
+          lists: allow("true"),
+          todos: allow(`data.id != '${ids.refconvT2}'`),
+          owners: allow("true", { fields: { name: "data.name == 'bob'" } }),
+        };
+        await debugQuery("debugQuery nested", { lists: { ...LISTS, todos: { owner: {} } } }, nested);
+        await debugQuery("debugQuery nested reverse", { owners: { ...OWNERS, todos: {} } }, nested);
+        await debugQuery("debugQuery where through links", { lists: { $: { where: { "todos.owner.name": "bob" } } } }, nested);
+        await debugQuery("debugQuery page", { owners: { $: { where: OWNERS.$.where, limit: 2, order: { serverCreatedAt: "asc" } } } }, nested);
+        // the checks see and show the whole entity under a projection
+        await debugQuery("debugQuery fields", { owners: { $: { where: OWNERS.$.where, fields: ["id"] } } }, { owners: allow("data.name == 'alice'") });
+        // a namespace the override leaves out has no rule, whatever is saved
+        await debugQuery("debugQuery uncovered namespace", { lists: LISTS }, { owners: allow("false") });
+        await debugQuery("debugQuery empty override", { lists: LISTS }, {});
+        await debugQuery("debugQuery raw result", { lists: LISTS }, { lists: allow("data.name") });
+        await debugQuery("debugQuery ruleParams and bind", { $$ruleParams: { want: "L2" }, lists: LISTS }, { lists: allow("wanted", { bind: ["wanted", "data.name == ruleParams.want"] }) });
+        await debugQuery("debugQuery data.ref", { lists: LISTS }, { lists: allow("'alice' in data.ref('todos.owner.name')") });
+        await debugQuery("debugQuery invalid override", { lists: LISTS }, { lists: allow("data.name ==") });
+        // one evaluation answers both parts: two entities take two tokens
+        const limited = { $rateLimits: { dbg39: { limits: [{ capacity: 2 }] } }, lists: { allow: { view: "rateLimit.dbg39.limit('k')" } } };
+        await debugQuery("debugQuery rate limit", { lists: LISTS }, limited);
+        await debugQuery("debugQuery rate limit spent", { lists: LISTS }, limited);
+      },
+    },
   ];
   return steps;
 }

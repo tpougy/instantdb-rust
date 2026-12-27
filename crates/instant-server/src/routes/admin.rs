@@ -2508,142 +2508,27 @@ async fn query_perms_check_impl(
     service::assert_read_allowed(state, ctx.app_id).await?;
     let attrs = service::load_attrs(state, ctx.app_id).await?;
 
-    // run unfiltered, then evaluate view per top-level entity for check-results
-    let admin_perms = PermsCtx {
-        admin: true,
-        ..PermsCtx::default()
-    };
-    let unfiltered = service::run_query(state, ctx.app_id, &attrs, &admin_perms, q).await?;
-
-    let mut conn = state.pool.acquire().await.map_err(InstantError::from)?;
-    let rules = match rules_override {
-        Some(rules) => rules,
-        None => instant_core::perms::Rules::load(&mut conn, ctx.app_id).await?,
-    };
     // debugQuery / debugTransact may override request.ip / request.origin
-    // (admin/routes.clj:230-231, :332-333 ip-override / origin-override)
+    // (admin/routes.clj:230-231, :332-333 ip-override / origin-override), and
+    // the sandbox echoes CEL messages
     let auth_ctx = perms_check_auth_ctx(state, &ctx.perms, body);
-    let env = instant_core::perms::EvalEnv::new(ctx.app_id, &rules, &auth_ctx.request);
-    let mut check_results = vec![];
-    for form in &unfiltered.forms {
-        let program = rules.program(&form.etype, "view");
-        for e in &form.entities {
-            // legacy `entity-map` (instaql.clj:1956-1963) re-fetches the whole
-            // entity for the check regardless of any `fields` projection
-            let mut record = serde_json::Map::new();
-            record.insert("id".to_string(), json!(e.eid));
-            for t in &e.triples {
-                if let Some(a) = attrs.get(&t.a) {
-                    if a.value_type == ValueType::Blob && a.label != "id" && !t.v.is_null() {
-                        record.insert(a.label.clone(), t.v.clone());
-                    }
-                }
-            }
-            // field rules of the attrs the entity's rows carry, keyed by
-            // label (legacy join-rows->etype-maps, instaql.clj:1823-1857)
-            let mut labels: Vec<&str> = e
-                .triples
-                .iter()
-                .filter_map(|t| attrs.get(&t.a))
-                .filter(|a| a.etype == form.etype)
-                .map(|a| a.label.as_str())
-                .collect();
-            labels.sort_unstable();
-            labels.dedup();
-            let field_programs: Vec<(&str, instant_core::perms::Program)> = labels
-                .into_iter()
-                .filter_map(|label| rules.field_program(&form.etype, label).map(|p| (label, p)))
-                .collect();
-            let programs: Vec<&instant_core::perms::Program> = std::iter::once(&program)
-                .chain(field_programs.iter().map(|(_, p)| p))
-                .collect();
-            let mut data = instant_core::perms::fetch_entity_map(
-                &mut conn,
-                ctx.app_id,
-                &attrs,
-                &form.etype,
-                e.eid,
-            )
-            .await?
-            .unwrap_or_else(|| instant_core::perms::base_entity_map(&attrs, &form.etype, e.eid));
-            instant_core::perms::attach_program_refs(
-                &mut conn,
-                ctx.app_id,
-                &attrs,
-                &form.etype,
-                e.eid,
-                &programs,
-                &mut data,
-            )
-            .await?;
-            let auth_val = instant_core::perms::build_auth_value(
-                &mut conn, ctx.app_id, &attrs, &auth_ctx, &programs,
-            )
-            .await?;
-            let rule_params = q.get("$$ruleParams").cloned().unwrap_or(json!({}));
-            let data = Value::Object(data);
-            let ok = instant_core::perms::eval_program(
-                &program,
-                &data,
-                None,
-                &auth_val,
-                &rule_params,
-                &env,
-            )
-            .await?;
-            // legacy keys check results by [etype id label] (instaql.clj:2028-2037);
-            // `label` is nil for the entity-level view check
-            check_results.push(json!({
-                "id": e.eid,
-                "entity": form.etype,
-                "label": null,
-                "record": record,
-                "program": {
-                    "etype": form.etype,
-                    "action": "view",
-                    "code": program.code(),
-                    "display-code": program.expr,
-                },
-                "check": ok,
-            }));
-            // a field rule that fails to evaluate fails the whole check like
-            // the view rule does
-            for (label, field_program) in &field_programs {
-                let ok = instant_core::perms::eval_program(
-                    field_program,
-                    &data,
-                    None,
-                    &auth_val,
-                    &rule_params,
-                    &env,
-                )
-                .await?;
-                check_results.push(json!({
-                    "id": e.eid,
-                    "entity": form.etype,
-                    "label": label,
-                    "record": record,
-                    "program": {
-                        "etype": form.etype,
-                        "action": "view",
-                        "code": field_program.code(),
-                        "display-code": field_program.expr,
-                    },
-                    "check": ok,
-                }));
-            }
-        }
-    }
-
-    // the actual filtered result, under the same request overrides and with
-    // the sandbox's CEL messages (legacy binds both around the whole query)
     let perms = PermsCtx {
-        ip: auth_ctx.request.ip.clone(),
-        origin: auth_ctx.request.origin.clone(),
+        ip: auth_ctx.request.ip,
+        origin: auth_ctx.request.origin,
         show_cel_errors: true,
-        ..ctx.perms.clone()
+        ..ctx.perms
     };
-    let result = service::run_query(state, ctx.app_id, &attrs, &perms, q).await?;
+    // one evaluation, under the override when there is one, decides both the
+    // checks and the rows
+    let (result, check_results) = service::run_query_checked(
+        state,
+        ctx.app_id,
+        &attrs,
+        &perms,
+        q,
+        rules_override.as_ref(),
+    )
+    .await?;
     let tree = object_tree(&result, &attrs, q, inference);
     Ok(json!({
         "check-results": check_results,
@@ -3062,5 +2947,227 @@ mod sort_order_tests {
         assert_eq!(v[1], &json!("-infinity"));
         assert_eq!(v.last().unwrap(), &&json!("not a date"));
         assert_eq!(v[v.len() - 2], &json!("infinity"));
+    }
+}
+
+/// Issue #191: `rules-override` decides everything the perms-check routes
+/// answer, not only `check-results`.
+#[cfg(test)]
+mod rules_override_tests {
+    use super::*;
+    use crate::test_support as ts;
+
+    struct Fx {
+        state: Arc<AppState>,
+        app_id: Uuid,
+        /// the admin token plus `as-guest`
+        guest: HeaderMap,
+    }
+
+    impl Fx {
+        async fn new() -> Fx {
+            let state = ts::bootstrapped_state().await;
+            let app_id = ts::mk_app(&state.pool).await;
+            let token = Uuid::new_v4();
+            sqlx::query("INSERT INTO app_admin_tokens (app_id, token) VALUES ($1, $2)")
+                .bind(app_id)
+                .bind(token)
+                .execute(&state.pool)
+                .await
+                .expect("insert admin token");
+            let mut guest = HeaderMap::new();
+            guest.insert("app-id", app_id.to_string().parse().unwrap());
+            guest.insert("authorization", format!("Bearer {token}").parse().unwrap());
+            guest.insert("as-guest", "true".parse().unwrap());
+            Fx {
+                state,
+                app_id,
+                guest,
+            }
+        }
+
+        /// Writes admin-SDK steps, creating the attrs they need.
+        async fn seed(&self, steps: Value) {
+            let attrs = service::load_attrs(&self.state, self.app_id)
+                .await
+                .expect("attrs");
+            let steps = translate_steps(&attrs, &steps, false).expect("translate");
+            ts::transact(&self.state, self.app_id, steps).await;
+        }
+
+        async fn save_rules(&self, code: &Value) {
+            sqlx::query(
+                "INSERT INTO rules (app_id, code) VALUES ($1, $2)
+                 ON CONFLICT (app_id) DO UPDATE SET code = EXCLUDED.code",
+            )
+            .bind(self.app_id)
+            .bind(code)
+            .execute(&self.state.pool)
+            .await
+            .expect("save rules");
+        }
+
+        async fn debug_query(&self, query: Value, rules: Option<&Value>) -> Result<Value> {
+            let body = json!({"query": query, "rules-override": rules});
+            query_perms_check_impl(&self.state, &self.guest, &HashMap::new(), &body).await
+        }
+    }
+
+    /// `(entity, id, label, check)` of every check, sorted.
+    fn checks(res: &Value) -> Vec<(String, String, Option<String>, Value)> {
+        let mut out: Vec<_> = res["check-results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["entity"].as_str().unwrap().to_string(),
+                    c["id"].as_str().unwrap().to_string(),
+                    c["label"].as_str().map(str::to_string),
+                    c["check"].clone(),
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+        out
+    }
+
+    #[tokio::test]
+    async fn the_override_decides_the_checks_and_the_result() {
+        let fx = Fx::new().await;
+        let id = Uuid::new_v4();
+        fx.seed(json!([["update", "notes", id, {"title": "one"}]]))
+            .await;
+        let rule = |allow: bool| {
+            let r = allow.to_string();
+            json!({"notes": {"allow": {"view": r, "update": r}}})
+        };
+        for saved in [false, true] {
+            fx.save_rules(&rule(saved)).await;
+            for over in [None, Some(true), Some(false)] {
+                let case = format!("saved {saved}, override {over:?}");
+                let expected = over.unwrap_or(saved);
+                let code = over.map(rule);
+
+                let res = fx
+                    .debug_query(json!({"notes": {}}), code.as_ref())
+                    .await
+                    .expect(&case);
+                assert_eq!(
+                    checks(&res),
+                    vec![("notes".into(), id.to_string(), None, json!(expected))],
+                    "{case}"
+                );
+                let rows = res["result"]["notes"].as_array().unwrap();
+                assert_eq!(rows.len(), usize::from(expected), "{case}");
+
+                let body = json!({
+                    "steps": [["update", "notes", id, {"title": "two"}]],
+                    "rules-override": code,
+                });
+                let res = transact_perms_check_impl(&fx.state, &fx.guest, &HashMap::new(), &body)
+                    .await
+                    .expect(&case);
+                assert_eq!(res["all-checks-ok?"], json!(expected), "{case}");
+                assert_eq!(res["committed?"], json!(false), "{case}");
+            }
+        }
+    }
+
+    /// Linked entities and hidden fields: the checks list each one the result
+    /// was filtered by, under the override.
+    #[tokio::test]
+    async fn the_override_reaches_linked_entities_and_field_rules() {
+        let fx = Fx::new().await;
+        let [list, shown, hidden] = [(); 3].map(|_| Uuid::new_v4());
+        fx.seed(json!([
+            ["update", "todos", shown, {"title": "shown", "secret": "a"}],
+            ["update", "todos", hidden, {"title": "hidden", "secret": "b"}],
+            ["update", "lists", list, {"name": "l"}],
+            ["link", "lists", list, {"todos": [shown, hidden]}]
+        ]))
+        .await;
+        // the saved rules say the opposite everywhere
+        fx.save_rules(&json!({
+            "lists": {"allow": {"view": "false"}},
+            "todos": {"allow": {"view": "data.title == 'hidden'"}}
+        }))
+        .await;
+        let over = json!({"todos": {
+            "allow": {"view": "data.title == 'shown'"},
+            "fields": {"secret": "false"}
+        }});
+        let res = fx
+            .debug_query(json!({"lists": {"todos": {}}}), Some(&over))
+            .await
+            .expect("debugQuery");
+        let mut want = vec![
+            ("lists".into(), list.to_string(), None, json!(true)),
+            ("todos".into(), shown.to_string(), None, json!(true)),
+            (
+                "todos".into(),
+                shown.to_string(),
+                Some("secret".into()),
+                json!(false),
+            ),
+            ("todos".into(), hidden.to_string(), None, json!(false)),
+            (
+                "todos".into(),
+                hidden.to_string(),
+                Some("secret".into()),
+                json!(false),
+            ),
+        ];
+        want.sort_by(|a: &(String, String, Option<String>, Value), b| {
+            (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2))
+        });
+        assert_eq!(checks(&res), want);
+        let todos = res["result"]["lists"][0]["todos"].as_array().unwrap();
+        assert_eq!(todos.len(), 1);
+        assert_eq!(todos[0]["title"], "shown");
+        assert!(todos[0].get("secret").is_none(), "{todos:?}");
+
+        // no rule covers `lists` in the override: no program, allowed
+        let of = |id: Uuid| {
+            res["check-results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == json!(id) && c["label"].is_null())
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(of(list)["program"], json!({}));
+        // the record is the stored entity, hidden fields included
+        assert_eq!(
+            of(hidden)["record"],
+            json!({"id": hidden, "title": "hidden", "secret": "b"})
+        );
+    }
+
+    /// The checks and the rows come from one evaluation, so each entity
+    /// charges the override's bucket once.
+    #[tokio::test]
+    async fn a_rate_limited_override_is_charged_once_per_entity() {
+        let fx = Fx::new().await;
+        fx.seed(json!([
+            ["update", "notes", Uuid::new_v4(), {"title": "one"}],
+            ["update", "notes", Uuid::new_v4(), {"title": "two"}]
+        ]))
+        .await;
+        let over = json!({
+            "$rateLimits": {"dbg": {"limits": [{"capacity": 2}]}},
+            "notes": {"allow": {"view": "rateLimit.dbg.limit('k')"}}
+        });
+        let res = fx
+            .debug_query(json!({"notes": {}}), Some(&over))
+            .await
+            .expect("two entities fit two tokens");
+        assert_eq!(res["result"]["notes"].as_array().unwrap().len(), 2);
+        let err = fx
+            .debug_query(json!({"notes": {}}), Some(&over))
+            .await
+            .expect_err("the bucket is empty");
+        assert_eq!(err.error_type, "rate-limited");
     }
 }

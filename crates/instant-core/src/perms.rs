@@ -186,6 +186,36 @@ impl Rules {
     }
 }
 
+impl Rules {
+    /// Legacy `get-program!`: [`Rules::program`], or None where neither a rule
+    /// nor a system default covers the action (allowed, `{:result true}`).
+    fn program_if_any(&self, etype: &str, action: &str) -> Option<Program> {
+        let p = self.program(etype, action);
+        (!p.path.is_empty() || etype.starts_with('$')).then_some(p)
+    }
+
+    /// A check's `program` as the perms-check sandbox shows it
+    /// (admin/routes.clj:361-374, instaql.clj permissioned-query-check).
+    fn shown_program(&self, etype: &str, action: &str, p: &Program) -> Value {
+        let path: Vec<&str> = p.path.iter().map(String::as_str).collect();
+        let display = if !path.is_empty() {
+            // the rule as written, a boolean included
+            get_in(&self.code, &path).cloned()
+        } else if p.is_false() && etype != "$files" {
+            // rule.clj fallback-program
+            Some(json!(format!("disallow_{action}_on_system_tables")))
+        } else {
+            None
+        };
+        json!({
+            "etype": etype,
+            "action": action,
+            "code": p.code(),
+            "display-code": display.unwrap_or_else(|| json!(p.expr)),
+        })
+    }
+}
+
 /// A rule expression found in the rules document, with the binds it sees
 /// and the path it was found at.
 struct RuleSource {
@@ -2138,23 +2168,6 @@ async fn attach_refs(
     Ok(())
 }
 
-/// Prefetch the `data.ref(...)` paths `programs` read into `map` (an entity
-/// map of `etype` / `eid`), for callers that evaluate rules outside the query
-/// and transaction pipelines (the perms-check sandbox).
-pub async fn attach_program_refs(
-    conn: &mut PgConnection,
-    app_id: Uuid,
-    attrs: &AttrMap,
-    etype: &str,
-    eid: Uuid,
-    programs: &[&Program],
-    map: &mut Map<String, Value>,
-) -> Result<()> {
-    let sources: Vec<&str> = programs.iter().flat_map(|p| p.all_sources()).collect();
-    let paths = extract_ref_paths(&sources, "data");
-    attach_refs(conn, app_id, attrs, etype, eid, &paths, map, None).await
-}
-
 /// Build the `auth` value (with auth.ref prefetch, paths start with "$user.").
 /// Legacy binds `auth` as an `AuthCelMap` for every rule evaluation
 /// (cel.clj:279-293, :556-580), so `$files` / `$streams` checks and the
@@ -2282,6 +2295,26 @@ impl<'a> PermsFilter<'a> {
         forms: &[crate::instaql::Form],
         topics: Option<&mut LookupTopics>,
     ) -> Result<()> {
+        self.filter_with_checks(conn, app_id, attrs, result, forms, topics, None)
+            .await
+    }
+
+    /// [`PermsFilter::filter_with_forms_tracked`], also listing in `checks`
+    /// every check the filter decided by, as the perms-check sandbox shows
+    /// them. Legacy's permissioned-query-check builds `check-results` and the
+    /// filtered nodes from one evaluation, so the two can't disagree and a
+    /// rule's rateLimit is charged once.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn filter_with_checks(
+        &self,
+        conn: &mut PgConnection,
+        app_id: Uuid,
+        attrs: &AttrMap,
+        result: &mut QueryResult,
+        forms: &[crate::instaql::Form],
+        topics: Option<&mut LookupTopics>,
+        checks: Option<&mut Vec<Value>>,
+    ) -> Result<()> {
         let mut memo = CheckMemo::default();
         let mut todo = CheckTodo::default();
         for form in &result.forms {
@@ -2298,6 +2331,9 @@ impl<'a> PermsFilter<'a> {
         }
         self.evaluate(conn, app_id, attrs, &todo, &mut memo, topics)
             .await?;
+        if let Some(checks) = checks {
+            *checks = self.shown_checks(conn, app_id, attrs, &todo, &memo).await?;
+        }
         for form in &mut result.forms {
             // the cursors come from the first and last rows whose cursor
             // triple is viewable; has-next / has-previous stay as computed
@@ -2373,6 +2409,80 @@ impl<'a> PermsFilter<'a> {
         Ok(())
     }
 
+    /// The evaluated checks as legacy's `check-results` (instaql.clj
+    /// permissioned-query-check): one per `[etype id]` view rule and per
+    /// `[etype id label]` field rule, for every entity a row of the result
+    /// touches, linked ones included. `record` is the whole stored entity,
+    /// whatever `fields` the query asked for. Legacy lists them in hash map
+    /// order; here each entity's view check comes first, then its fields.
+    async fn shown_checks(
+        &self,
+        conn: &mut PgConnection,
+        app_id: Uuid,
+        attrs: &AttrMap,
+        todo: &CheckTodo,
+        memo: &CheckMemo,
+    ) -> Result<Vec<Value>> {
+        let mut by_etype: HashMap<&str, Vec<Uuid>> = HashMap::new();
+        for (etype, eid) in &todo.views {
+            by_etype.entry(etype).or_default().push(*eid);
+        }
+        let mut records: HashMap<(&str, Uuid), Value> = HashMap::new();
+        let mut view_programs: HashMap<&str, Value> = HashMap::new();
+        for (etype, eids) in by_etype {
+            for (eid, m) in fetch_stored_entity_maps(conn, app_id, attrs, etype, &eids).await? {
+                records.insert((etype, eid), Value::Object(m));
+            }
+            let program = match self.rules.program_if_any(etype, "view") {
+                Some(p) => self.rules.shown_program(etype, "view", &p),
+                None => json!({}),
+            };
+            view_programs.insert(etype, program);
+        }
+        let mut field_programs: HashMap<(&str, &str), Value> = HashMap::new();
+        let mut fields: HashMap<(&str, Uuid), Vec<(&str, &Value)>> = HashMap::new();
+        for key in &todo.fields {
+            let Some(result) = memo.field.get(key) else {
+                continue; // no rule on this field
+            };
+            let (etype, eid, label) = key;
+            if !field_programs.contains_key(&(etype.as_str(), label.as_str())) {
+                if let Some(p) = self.rules.field_program(etype, label) {
+                    field_programs
+                        .insert((etype, label), self.rules.shown_program(etype, "view", &p));
+                }
+            }
+            fields
+                .entry((etype, *eid))
+                .or_default()
+                .push((label, result));
+        }
+        let mut out = vec![];
+        for key in &todo.views {
+            let (etype, eid) = (key.0.as_str(), key.1);
+            let record = records.get(&(etype, eid)).unwrap_or(&Value::Null);
+            out.push(json!({
+                "id": eid,
+                "entity": etype,
+                "label": null,
+                "record": record,
+                "program": view_programs.get(etype),
+                "check": memo.view.get(key),
+            }));
+            for (label, result) in fields.get(&(etype, eid)).into_iter().flatten() {
+                out.push(json!({
+                    "id": eid,
+                    "entity": etype,
+                    "label": label,
+                    "record": record,
+                    "program": field_programs.get(&(etype, *label)),
+                    "check": result,
+                }));
+            }
+        }
+        Ok(out)
+    }
+
     async fn evaluate(
         &self,
         conn: &mut PgConnection,
@@ -2390,8 +2500,8 @@ impl<'a> PermsFilter<'a> {
                 continue;
             }
             let program = self.rules.program(etype, "view");
-            let ok = if program.is_true() {
-                true
+            let verdict = if program.is_true() {
+                Value::Bool(true)
             } else {
                 let mut data = memo
                     .data_with_refs(conn, app_id, attrs, etype, *eid)
@@ -2435,17 +2545,19 @@ impl<'a> PermsFilter<'a> {
                     .auth_value(conn, app_id, attrs, &program, memo, topics.as_deref_mut())
                     .await?;
                 let env = EvalEnv::new(app_id, self.rules, &self.auth.request);
-                eval_program(
+                eval_program_result(
                     &program,
                     &Value::Object(data),
                     None,
                     &auth_val,
                     &self.rule_params,
+                    None,
+                    None,
                     &env,
                 )
                 .await?
             };
-            memo.view.insert(key, ok);
+            memo.view.insert(key, verdict);
         }
         for (etype, eid, label) in &todo.fields {
             let key = (etype.clone(), *eid, label.clone());
@@ -2480,16 +2592,18 @@ impl<'a> PermsFilter<'a> {
                 .auth_value(conn, app_id, attrs, &program, memo, topics.as_deref_mut())
                 .await?;
             let env = EvalEnv::new(app_id, self.rules, &self.auth.request);
-            let ok = eval_program(
+            let verdict = eval_program_result(
                 &program,
                 &Value::Object(data),
                 None,
                 &auth_val,
                 &self.rule_params,
+                None,
+                None,
                 &env,
             )
             .await?;
-            memo.field.insert(key, ok);
+            memo.field.insert(key, verdict);
         }
         Ok(())
     }
@@ -2656,8 +2770,9 @@ impl CheckTodo {
 /// Rule outcomes and entity maps of one query's permission pass.
 #[derive(Default)]
 struct CheckMemo {
-    view: HashMap<(String, Uuid), bool>,
-    field: HashMap<(String, Uuid, String), bool>,
+    /// each rule's own result ([`is_permitted`] is the verdict)
+    view: HashMap<(String, Uuid), Value>,
+    field: HashMap<(String, Uuid, String), Value>,
     /// the `data` binding per entity: the node's own triples when the
     /// query fetched the whole entity, else re-read in full
     data: HashMap<(String, Uuid), Map<String, Value>>,
@@ -2715,14 +2830,12 @@ impl CheckMemo {
         let view = self
             .view
             .get(&(a.etype.clone(), t.e))
-            .copied()
-            .unwrap_or(true);
+            .is_none_or(is_permitted);
         view && (a.label == "id"
             || self
                 .field
                 .get(&(a.etype.clone(), t.e, a.label.clone()))
-                .copied()
-                .unwrap_or(true))
+                .is_none_or(is_permitted))
     }
 }
 
