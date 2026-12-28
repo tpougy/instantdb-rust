@@ -753,6 +753,81 @@ async fn linked_ref_of_an_entity_named_by_a_lookup() {
     .await;
 }
 
+/// A second error next to such a ref. The ref has a value, so it can decide
+/// the rule against an operand that throws, and a later check that throws is
+/// the one reported. Legacy stops at its crash on the ref in both cases
+/// (linkperms seeds 106589 and 106598).
+#[tokio::test]
+async fn a_ref_through_a_lookup_beside_another_error() {
+    let w = World::new().await;
+    let slug = Uuid::new_v4();
+    w.admin(json!([
+        ["add-attr", {"id": slug, "forward-identity": [Uuid::new_v4(), "todos", "slug"],
+          "value-type": "blob", "cardinality": "one", "unique?": true, "index?": true}],
+        ["add-triple", w.todo, slug, "s"],
+        w.link()
+    ]))
+    .await;
+    let by_slug = json!([slug, "s"]);
+    let id_step = json!(["add-triple", by_slug, w.ids.todos_id, by_slug]);
+    let link = json!(["add-triple", by_slug, w.ids.todos_owner, w.owner]);
+    // by the lookup and by the id: the same answer
+    for steps in [json!([id_step, link]), json!([w.link()])] {
+        w.denied(
+            rev_link_rule("1 / 0 == 1 && 'bob' in linkedData.ref('owner.name')"),
+            steps.clone(),
+            "owners",
+        )
+        .await;
+        w.allowed(
+            rev_link_rule("1 / 0 == 1 || 'ann' in linkedData.ref('owner.name')"),
+            steps.clone(),
+        )
+        .await;
+        // a ref that doesn't decide the rule leaves the error
+        let e = w
+            .fails(
+                rev_link_rule("1 / 0 == 1 && 'ann' in linkedData.ref('owner.name')"),
+                steps,
+            )
+            .await;
+        assert_eq!(e.error_type, "permission-evaluation-failed");
+        assert_eq!(e.hint.unwrap()["rule"], json!(["owners", "link"]));
+    }
+
+    let gone = json!(["retract-triple", w.todo, w.ids.todos_owner, Uuid::new_v4()]);
+    let rules = json!({
+        "todos": {"allow": {"unlink": {"owner": "linkedData.name == 'ann'"}}},
+        "owners": {"allow": {"link": {"todos": "linkedData.ref('owner.name') == ['ann']"}}}
+    });
+    let e = w.fails(rules, json!([id_step, link, gone])).await;
+    assert_eq!(e.error_type, "permission-evaluation-failed");
+    assert_eq!(e.hint.unwrap()["rule"], json!(["todos", "unlink"]));
+}
+
+/// Of several link / unlink rules that throw, the first step's is reported,
+/// and within a step the forward side's.
+#[tokio::test]
+async fn the_first_link_or_unlink_rule_that_throws_is_reported() {
+    let w = World::new().await;
+    let gone = json!(["retract-triple", w.todo, w.ids.todos_owner, Uuid::new_v4()]);
+    let throws = "1 / 0 == 1";
+    let rules = json!({
+        "todos": {"allow": {"link": {"owner": throws}, "unlink": {"owner": "linkedData.name == 'ann'"}}},
+        "owners": {"allow": {"link": {"todos": throws}}}
+    });
+    for (steps, action) in [
+        (json!([w.link(), gone]), "link"),
+        (json!([gone, w.link()]), "unlink"),
+    ] {
+        let e = w.fails(rules.clone(), steps).await;
+        assert_eq!(e.error_type, "permission-evaluation-failed");
+        assert_eq!(e.hint.unwrap()["rule"], json!(["todos", action]));
+    }
+    let e = w.fails(rev_link_rule(throws), json!([w.link()])).await;
+    assert_eq!(e.hint.unwrap()["rule"], json!(["owners", "link"]));
+}
+
 /// The two sides of a self link are two checks, also when `$default` is the
 /// rule of both.
 #[tokio::test]

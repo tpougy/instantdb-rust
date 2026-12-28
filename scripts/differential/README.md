@@ -1232,12 +1232,15 @@ rotation doesn't run it twice).
   transactions of the same shapes. Deliberate divergences are pinned
   `EXCEPTIONS` and rewrites in the script (an unhit one fails the run), and a
   run where no transaction is allowed, denied, or fails either way fails too.
+  Which outcomes legacy's crash on `linkedData.ref` explains is decided in
+  `link-perms-exceptions.mjs` (self-test `link-perms-exceptions.test.mjs`).
   A check legacy lists twice because its program cache evicted the rule
   mid-transaction is folded and counted ("legacy repeats").
   `node fuzz-link-perms.mjs <app> <app> <token> [seed] [worlds]`; seeds
-  901, 106435, 106445 and 106506 with 30 generated worlds per PR
-  (`FUZZ_LINKPERMS_SEEDS` / `FUZZ_LINKPERMS_ROUNDS`), those plus seven fresh
-  seeds with 90 nightly;
+  901, 106435, 106445, 106506 and 106598 with 30 generated worlds per PR and
+  106589 with 49 (`FUZZ_LINKPERMS_SEEDS` / `FUZZ_LINKPERMS_ROUNDS` /
+  `FUZZ_LINKPERMS_SEED_ROUNDS`), those plus seven fresh seeds with 90
+  nightly;
   `ONLY=<regex>` narrows to matching world names, `DUMP=1` prints every
   outcome.
 - `fuzz-race.mjs` — **rust-only** subscription race invariants (issue #51):
