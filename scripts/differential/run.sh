@@ -174,11 +174,9 @@ seed_rounds() {
 }
 # run_rounds <layer> <seed>: the rounds that seed runs at
 run_rounds() {
-  if [ "$1" = schemapush ]; then
-    seed_rounds "$2" "${ROUNDS[$1]}" "${FUZZ_SCHEMAPUSH_SEED_ROUNDS:-}"
-  else
-    echo "${ROUNDS[$1]}"
-  fi
+  # FUZZ_<layer>_SEED_ROUNDS, next to the layer's FUZZ_<layer>_ROUNDS
+  local per_seed="${ROUNDS_VAR[$1]%_ROUNDS}_SEED_ROUNDS"
+  seed_rounds "$2" "${ROUNDS[$1]}" "${!per_seed:-}"
 }
 # rerun_cmd <run>: the local command that makes that one run again
 rerun_cmd() {
@@ -202,7 +200,10 @@ for l in $SEED_ORDER; do
     printf '%s\t%s\t%s\t%s\n' "$l" "${ROUNDS_VAR[$l]}" "${ROUNDS[$l]}" "${PLAN_SEEDS[$l]}" >> "$RUNS_DIR/seeds"
   fi
 done
-if [ -n "${FUZZ_SCHEMAPUSH_SEED_ROUNDS:-}" ]; then echo "schemapush per-seed rounds: $FUZZ_SCHEMAPUSH_SEED_ROUNDS"; fi
+for l in $SEED_ORDER; do
+  per_seed="${ROUNDS_VAR[$l]%_ROUNDS}_SEED_ROUNDS"
+  if [ -n "${!per_seed:-}" ]; then echo "$l per-seed rounds: ${!per_seed}"; fi
+done
 for spec in $PINNED_RUNS; do
   run="${spec%=*}"
   echo "pinned: $run runs on the ${spec#*=} leg"
@@ -255,6 +256,8 @@ echo "== differential mixed fixed-id hash self-test =="
 node id-hash.test.mjs
 echo "== differential core fuzz exceptions self-test =="
 node fuzz-exceptions.test.mjs
+echo "== differential link rule exceptions self-test =="
+node link-perms-exceptions.test.mjs
 echo "== differential webhook event barrier self-test =="
 node webhook-barrier.test.mjs
 echo "== differential value-edge battery self-test =="

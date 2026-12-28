@@ -32,6 +32,7 @@
 //      DUMP=1 prints every outcome, ONLY=<regex> runs the matching worlds
 
 import { canon, connect, firstDifference, makeIdFactory, psql, uuid } from "./lib.mjs";
+import { linkedRefCrash, lookupRefCrash } from "./link-perms-exceptions.mjs";
 
 const [appIdLegacy, appIdRust, adminToken] = process.argv.slice(2);
 const seed = Number(process.argv[5] ?? 901);
@@ -457,6 +458,13 @@ for (const [name, rule] of Object.entries({
 }
 world("compile/actions-in-unlink", T({ unlink: { project: "actions.data == 'update'" } }), ERROR_OPS());
 
+// two rules that throw: the first step's is reported
+world("error/link-and-unlink-order", T({ link: { watch: "1 / 0 == 1" }, unlink: { watch: "linkedData.name == 'p2'" } }), [
+  tx([link("t2", "watch", "p1"), unlink("t2", "watch", "px")]),
+  tx([unlink("t2", "watch", "px"), link("t2", "watch", "p1")]),
+  tx([unlink("t2", "watch", "px"), link("t2", "watch", "p1")], { via: "http" }),
+]);
+
 // --- sandbox rules-override
 world("override/rules", T({ link: { project: "false" } }), [
   tx([link("t2", "project", "p1")], { checkOnly: true, override: T({ link: { project: "linkedData.name == 'p1'" } }) }),
@@ -475,6 +483,19 @@ world("gap/rev-data-ref", P({ link: { tasks: "data.ref('tasks.title') == ['t1']"
 world("gap/linked-ref-of-a-lookup", P({ link: { tasks: "linkedData.ref('project.name') == ['p1']" } }), [
   tx([link("t1", "project", "p2")], { checkOnly: true }),
   tx([link("~t1", "project", "p2")], { exception: "linked-ref-of-a-lookup" }),
+]);
+// ...and where that crash isn't the error either server reports. By id both
+// evaluate the same rules, in the same order
+world("gap/linked-ref-crash-behind-an-error", P({ link: { tasks: "1 / 0 == 1 && 'p2' in linkedData.ref('watch.name')" } }), [
+  tx([link("t2", "project", "p1")]),
+  tx([link("~t2", "project", "p1")], { exception: "linked-ref-crash-elsewhere" }),
+  tx([link("~t2", "project", "p1")], { exception: "linked-ref-crash-elsewhere", via: "http" }),
+]);
+world("gap/linked-ref-crash-before-an-error", { ...T({ unlink: { watch: "linkedData.name == 'p2'" } }), ...P({ link: { watchers: "linkedData.ref('project.name') == ['p1']" } }) }, [
+  tx([link("t2", "watch", "p1"), unlink("t2", "watch", "px")]),
+  tx([link("~t2", "watch", "p1"), unlink("t2", "watch", "px")], { exception: "linked-ref-crash-elsewhere" }),
+  // the unlink is checked first
+  tx([unlink("t2", "watch", "px"), link("~t2", "watch", "p1")]),
 ]);
 world("gap/created-target-without-id", P({ view: "true" }), [
   tx([up("~pn", { name: "pn" }), link("t2", "project", "~pn")], { exception: "created-lookup-target", omitIds: true }),
@@ -613,8 +634,8 @@ for (const w of RUN) {
       ...(opts.cascade ? { "on-delete": "cascade" } : {}),
     };
     ATTRS.push(a);
-    w.attrs[`${side}.${label}`] = { id, side, label, to: opts.to };
-    if (opts.to) w.attrs[`${opts.to}.${opts.rev}`] = { id, side, label, to: opts.to, reverse: true };
+    w.attrs[`${side}.${label}`] = { id, side, label, to: opts.to, rev: opts.rev };
+    if (opts.to) w.attrs[`${opts.to}.${opts.rev}`] = { id, side, label, to: opts.to, rev: opts.rev, reverse: true };
   };
   attr("T", "id", { unique: true });
   attr("T", "title");
@@ -914,7 +935,6 @@ const [legacy, rust] = await Promise.all([runOn("legacy"), runOn("rust")]);
 // retires it instead of hiding behind it.
 
 const says = (v, text) => JSON.stringify(v ?? null).includes(text);
-const REF_CRASH = "Function '_ref' failed with arg(s)";
 const EXCEPTIONS = {
   // a reverse link rule's linkedData is the entity as the steps leave it, and
   // the `id` step of an entity named by a lookup writes the lookup there:
@@ -922,6 +942,11 @@ const EXCEPTIONS = {
   // refs of the entity the lookup found
   "linked-ref-of-a-lookup": (w, l, r) =>
     linkedRefCrash(l) && r.check.allOk === true && r.reply.op === "transact-ok" && r.live === "converged",
+  // ...which leaves another error to report on either side: the one left of
+  // the ref on legacy, or a later check's here (link-perms-exceptions.mjs)
+  "linked-ref-crash-elsewhere": (w, l, r, op) =>
+    lookupRefCrash(w, op, l, r) && r.reply.type?.startsWith("permission-") &&
+    ["state", "guest", "live"].every((k) => canon(l[k]) === canon(r[k])) && r.live === "converged",
   // rule.clj builds a reverse link / unlink program with the forward
   // namespace: its binds are looked up there and `data.ref` walks from there
   "reverse-rule-namespace": (w, l, r) =>
@@ -936,15 +961,6 @@ const EXCEPTIONS = {
     // (the entity has no `id`, so `live` can't match its two views by it)
     [r.guest, r.live].every((seen) => says(seen, "slug-pn")),
 };
-const linkedRefCrash = (l) =>
-  l.check.type === "permission-evaluation-failed" && l.check.hint?.error?.type === "INTERNAL_ERROR" && says(l.check, REF_CRASH);
-/// ...which generated ops reach too: a link step whose forward entity is
-/// named by a lookup, and a rule of ours that didn't throw that way
-const namesForwardByLookup = (w, op) =>
-  op.steps.some(([action, side, name, obj]) => {
-    if (action !== "link") return false;
-    return Object.entries(obj).some(([label, targets]) => (w.attrs[`${side}.${label}`]?.reverse ? targets : [name]).some((n) => n.startsWith("~")));
-  });
 const hits = new Map([...Object.keys(EXCEPTIONS), "reverse-program-etype", "reverse-error-rule", "reverse-action-key"].map((id) => [id, 0]));
 const hit = (id) => hits.set(id, hits.get(id) + 1);
 
@@ -1017,12 +1033,13 @@ for (const w of RUN) {
     const where = `${w.name} #${i} ${op.as ?? "guest"}/${op.checkOnly ? "check" : (op.via ?? "ws")} ${JSON.stringify(op.steps)}`;
     if (process.env.DUMP) console.log(`${where} rules=${JSON.stringify(w.rules)}\n  legacy: ${JSON.stringify(l)}\n  rust:   ${JSON.stringify(r)}`);
     if (op.exception) {
-      if (EXCEPTIONS[op.exception](w, l, r)) {
+      if (EXCEPTIONS[op.exception](w, l, r, op)) {
         hit(op.exception);
         continue;
       }
       console.error(`EXCEPTION ${op.exception} does not hold`);
-    } else if (linkedRefCrash(l) && namesForwardByLookup(w, op) && !says(r, "INTERNAL_ERROR") && [200, 400].includes(r.check.status)) {
+    } else if (canon(l) !== canon(r) && !op.checkOnly && lookupRefCrash(w, op, l, r)) {
+      // generated ops reach the documented crash too
       hit("linked-ref-of-a-lookup");
       // legacy wrote nothing: from here on the states may differ
       break;

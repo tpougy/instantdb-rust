@@ -531,7 +531,7 @@ jobs:
           # what the old fixed nightly lists had (fuzz 22+40, perms 4+12,
           # presence 4+8, fuzzschema 8+4, storage 3+7, sync 3+7, streams 3+5,
           # webhooks 2+5, auth 5+7, schemapush 7+7, dash 3+9, celerrors 1+7,
-          # linkperms 3+7,
+          # linkperms 6+7,
           # race 3+7). A dispatch's `seeds` input runs specific extra seeds
           # (and then skips its own fresh ones unless seed_rotation is set).
           # run.sh prints the whole plan first and writes each leg's runs,
@@ -736,9 +736,15 @@ jobs:
           # depth): the fixed error/ref-missing-attr-order-* worlds cover the
           # shape on every seed. 106506 (scheduled run 51996803646, world 59,
           # before #189) is the same shape, and the `one-rule` world has its
-          # two paths. Four at a time keeps the PR's four seeds one wave.
-          FUZZ_LINKPERMS_SEEDS: "901 106435 106445 106506"
+          # two paths. 106589 and 106598 (scheduled runs 52135533892, world 48,
+          # and 52162294498) reached legacy's crash on the `linkedData.ref` of
+          # an entity named by a lookup next to a second error; the fixed
+          # gap/linked-ref-crash-* worlds cover both shapes on every seed, and
+          # 106589 runs just past its world on PRs. Four at a time: the PR's
+          # six seeds are two waves (~40s each).
+          FUZZ_LINKPERMS_SEEDS: "901 106435 106445 106506 106589 106598"
           FUZZ_LINKPERMS_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '90' || '30' }}
+          FUZZ_LINKPERMS_SEED_ROUNDS: ${{ (github.event_name != 'schedule' && !inputs.nightly) && '106589:49' || '' }}
           FUZZ_LINKPERMS_JOBS: "4"
           FUZZ_RACE_SEEDS: "1 2 3"
           RACE_URL: http://localhost:8885
