@@ -30,6 +30,48 @@ Postgres at `postgres://instant:instant@localhost:5432/instant`.
 | `S3_PUBLIC_ENDPOINT` | `S3_ENDPOINT` | the endpoint written into presigned URLs (what browsers can reach) |
 | `S3_PRESIGN` | `1` | `$files.url` is a 7-day presigned GET, like hosted Instant. `0` proxies downloads through `/storage/serve` instead (private buckets, temporary credentials) |
 | `S3_PRESIGN_ACCESS_KEY_ID` / `S3_PRESIGN_SECRET_ACCESS_KEY` | — | optional long-lived keys used only for presigning (temporary role credentials cap a presigned URL's lifetime at the credential's) |
+| `S3_DESTINATIONS` | — | comma-separated names of extra S3 stores this node can write to, for [per-app storage destinations](#per-app-storage-destinations). Each name is lowercase letters, digits and `_`, starts with a letter, at most 32 characters. `x` and `x_public` cannot both be listed: they would share `S3_DEST_X_PUBLIC_ENDPOINT` |
+| `S3_DEST_<NAME>_BUCKET` | — | bucket of the destination `<name>` (the name in upper case; required for every listed name) |
+| `S3_DEST_<NAME>_ACCESS_KEY_ID` / `S3_DEST_<NAME>_SECRET_ACCESS_KEY` | — | the destination's static keys (required: named destinations do not use role credentials) |
+| `S3_DEST_<NAME>_ENDPOINT` | — | custom endpoint (R2, MinIO, ...); like `S3_ENDPOINT`, setting it selects path-style addressing (`S3_DEST_<NAME>_FORCE_PATH_STYLE=0\|1` overrides) |
+| `S3_DEST_<NAME>_REGION` | `us-east-1` | the destination's region (`auto` on R2) |
+| `S3_DEST_<NAME>_PUBLIC_ENDPOINT` | its `ENDPOINT` | the endpoint written into presigned URLs |
+| `S3_DEST_<NAME>_PRESIGN` | `1` | `0` serves the destination's files through the node instead of redirecting to a presigned URL |
+
+### Per-app storage destinations
+
+By default every app's `$files` go to `STORAGE_BACKEND`. A node can also know other S3 stores by name, and one app can be sent to one of them with a row in a table, without a restart:
+
+```bash
+# once per destination, on every node (needs a restart)
+S3_DESTINATIONS=media
+S3_DEST_MEDIA_BUCKET=my-bucket
+S3_DEST_MEDIA_ENDPOINT=https://<account>.r2.cloudflarestorage.com
+S3_DEST_MEDIA_REGION=auto
+S3_DEST_MEDIA_ACCESS_KEY_ID=...
+S3_DEST_MEDIA_SECRET_ACCESS_KEY=...
+```
+
+```sql
+-- per app, any time: new uploads of this app go to `media`
+INSERT INTO rust_app_storage (app_id, destination) VALUES ('<app-id>', 'media')
+ON CONFLICT (app_id) DO UPDATE SET destination = EXCLUDED.destination;
+
+-- back to the default store
+DELETE FROM rust_app_storage WHERE app_id = '<app-id>';
+```
+
+- The table holds only the name. Endpoints and keys stay in the environment, so SQL access cannot point the server at a new host. The row is read on each upload: a change applies to the next upload on every node.
+- **The row only decides where new files are written.** Reads, deletes and the storage sweeper follow where each file was written (its `rust_file_backends` marker), so an app can be moved between destinations, or back to the default, and its older files stay readable and are deleted from the right store.
+- **Every node must define the same destinations.** A node asked to store an upload for an app assigned to a destination it does not have, or to serve through `/storage/serve` a file written to one, answers 500 (`storage destination is not configured on this server`); it never falls back to its default store, and its sweeper leaves that destination's rows alone. One case gets no 500: a node with `STORAGE_BACKEND=s3` and presigning that sets no `S3_DESTINATIONS` at all (or runs an older build) hands out `$files.url` as a presigned URL of its default bucket without looking at where the file is, and for a file in a destination the store answers 404. Do not point an existing name at another bucket: the files already written would no longer be found.
+- A failed upload to a destination answers 500 `upload to the storage destination failed`. The store's own error, which names its endpoint and bucket, goes to the node's log.
+- `$files.url` of a file in a destination is a `/storage/serve` URL that redirects (307) to a presigned URL of the destination, signed for the day the `/storage/serve` URL was signed, so the 7-day lifetime does not grow. The presigned URL is for `GET`: a `HEAD` request that follows the redirect is refused by the store. With `S3_DEST_<NAME>_PRESIGN=0` the node fetches the object and serves it itself.
+- **CORS.** After the redirect the bytes come from the destination's bucket, not from this server, so the server's permissive CORS headers no longer apply. `<img>` and `<video>` are not affected. If an app reads file bytes from a script (`fetch`, `XMLHttpRequest`, a canvas), give the bucket a CORS rule that allows `GET` and `HEAD` from any origin (`*`): under the Fetch standard a browser sends `Origin: null` after a cross-origin redirect, so a rule that lists the app's origin does not match. Where the bucket's CORS cannot be opened, `S3_DEST_<NAME>_PRESIGN=0` keeps the node serving the bytes.
+- The `Content-Security-Policy: sandbox` and `nosniff` headers are on what the node serves. A redirected download carries the headers of the store instead, as with the presigned URLs of the `s3` backend: an uploaded `text/html` file opens in the origin of the destination's `PUBLIC_ENDPOINT`, so keep that off the app's own site.
+- On a node with `STORAGE_BACKEND=s3` and presigning, setting `S3_DESTINATIONS` makes `$files.url` of every app a `/storage/serve` URL that redirects to the presigned one, instead of the presigned URL itself. Downloads then depend on what `/storage/serve` depends on (a `BASE_URL` clients can reach, and one `SERVER_SECRET` for all nodes), and the CORS note above applies to the default bucket too (`S3_PRESIGN=0` is the alternative there).
+- Stream bytes (`$streams`) are not `$files` and always use `STORAGE_BACKEND`.
+- The sweeper cleans every store at the same time, each on its own: a destination that is down keeps only its own files queued. A delete a destination does not answer within 30 seconds is given up, along with the rest of that destination's batch, and retried on a later pass: a destination that went silent makes a pass 30 seconds longer and cannot stall it.
+- Which destinations hold files: `SELECT bucket AS destination, count(*) FROM rust_file_backends WHERE backend = 'destination' GROUP BY 1;`
 
 ## Email
 

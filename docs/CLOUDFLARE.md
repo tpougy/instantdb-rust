@@ -242,7 +242,8 @@ on the current code.
   error to the client, which has to send it again.
 - **`STORAGE_BACKEND=s3` on Workers.** It compiles; the S3 suites were not
   run against the Worker. `disk` has no place there; `postgres` is the
-  default and was the one tested.
+  default and was the one tested. The same goes for named storage
+  destinations (`S3_DESTINATIONS`): compiled, not run.
 - **The multinode, admin SDK and differential suites** against the Worker.
 - **CI coverage is a smoke test.** The `worker` job builds the Worker and
   runs the ws smoke, local-bus and webhook tests against it under
