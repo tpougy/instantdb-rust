@@ -76,36 +76,55 @@ pub struct S3Config {
 
 impl S3Config {
     pub fn from_env() -> anyhow::Result<Self> {
-        let bucket = std::env::var("S3_BUCKET")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("STORAGE_BACKEND=s3 requires S3_BUCKET"))?;
+        let var = |k: &str| std::env::var(k).ok();
         let region = ["AWS_REGION", "AWS_DEFAULT_REGION", "S3_REGION"]
             .iter()
-            .find_map(|k| std::env::var(k).ok().filter(|s| !s.is_empty()))
-            .unwrap_or_else(|| "us-east-1".to_string());
-        let parse = |name: &str| -> anyhow::Result<Option<url::Url>> {
-            match std::env::var(name).ok().filter(|s| !s.is_empty()) {
+            .find_map(|k| var(k).filter(|s| !s.is_empty()));
+        Self::load(&var, "S3_", region, "STORAGE_BACKEND=s3 requires S3_BUCKET")
+    }
+
+    /// The `S3_DEST_<NAME>_*` settings of a named destination
+    /// (`crate::storage::Destination`): the same knobs as the default store,
+    /// under the destination's own prefix.
+    pub fn for_destination(
+        name: &str,
+        var: &dyn Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
+        let prefix = format!("S3_DEST_{}_", name.to_ascii_uppercase());
+        let region = var(&format!("{prefix}REGION")).filter(|s| !s.is_empty());
+        Self::load(var, &prefix, region, &format!("{prefix}BUCKET is required"))
+    }
+
+    fn load(
+        var: &dyn Fn(&str) -> Option<String>,
+        prefix: &str,
+        region: Option<String>,
+        no_bucket: &str,
+    ) -> anyhow::Result<Self> {
+        let get = |k: &str| var(&format!("{prefix}{k}")).filter(|s| !s.is_empty());
+        let bucket = get("BUCKET").ok_or_else(|| anyhow::anyhow!("{no_bucket}"))?;
+        let parse = |k: &str| -> anyhow::Result<Option<url::Url>> {
+            match get(k) {
                 Some(s) => Ok(Some(
-                    url::Url::parse(&s).map_err(|e| anyhow::anyhow!("{name}: {e}"))?,
+                    url::Url::parse(&s).map_err(|e| anyhow::anyhow!("{prefix}{k}: {e}"))?,
                 )),
                 None => Ok(None),
             }
         };
-        let endpoint = parse("S3_ENDPOINT")?;
-        let public_endpoint = parse("S3_PUBLIC_ENDPOINT")?.or_else(|| endpoint.clone());
-        let path_style = match std::env::var("S3_FORCE_PATH_STYLE").as_deref() {
-            Ok("1") | Ok("true") => true,
-            Ok("0") | Ok("false") => false,
+        let endpoint = parse("ENDPOINT")?;
+        let public_endpoint = parse("PUBLIC_ENDPOINT")?.or_else(|| endpoint.clone());
+        let path_style = match get("FORCE_PATH_STYLE").as_deref() {
+            Some("1") | Some("true") => true,
+            Some("0") | Some("false") => false,
             _ => endpoint.is_some(),
         };
         let presign = !matches!(
-            std::env::var("S3_PRESIGN").as_deref(),
-            Ok("0") | Ok("false") | Ok("off")
+            get("PRESIGN").as_deref(),
+            Some("0") | Some("false") | Some("off")
         );
         Ok(S3Config {
             bucket,
-            region,
+            region: region.unwrap_or_else(|| "us-east-1".to_string()),
             endpoint,
             public_endpoint,
             path_style,
@@ -358,6 +377,27 @@ impl S3Client {
             }),
             _ => None,
         };
+        Self::new(cfg, static_creds, presign_creds)
+    }
+
+    /// A client that only ever signs with the given long-lived keys: no
+    /// role-based credentials to refresh, so no background task (what a
+    /// named destination uses).
+    pub fn with_static_keys(cfg: S3Config, access_key: String, secret_key: String) -> Self {
+        let creds = Credentials {
+            access_key,
+            secret_key,
+            session_token: None,
+            expires_at: None,
+        };
+        Self::new(cfg, Some(creds), None)
+    }
+
+    fn new(
+        cfg: S3Config,
+        static_creds: Option<Credentials>,
+        presign_creds: Option<Credentials>,
+    ) -> Self {
         S3Client {
             cfg,
             http: crate::http::builder(std::time::Duration::from_secs(300))
@@ -760,6 +800,90 @@ mod tests {
     }
     fn t0() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2013, 5, 24, 0, 0, 0).unwrap()
+    }
+
+    fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k| map.get(k).cloned()
+    }
+
+    #[test]
+    fn destination_config_reads_its_own_prefixed_vars() {
+        let var = vars(&[
+            ("S3_DEST_PHOTOS_BUCKET", "media"),
+            ("S3_DEST_PHOTOS_ENDPOINT", "https://acc.r2.example.com"),
+            ("S3_DEST_PHOTOS_REGION", "auto"),
+            ("S3_BUCKET", "the-default-bucket"),
+        ]);
+        let cfg = S3Config::for_destination("photos", &var).expect("config");
+        assert_eq!(cfg.bucket, "media");
+        assert_eq!(cfg.region, "auto");
+        assert!(
+            cfg.path_style,
+            "an endpoint selects path-style, like S3_ENDPOINT"
+        );
+        assert!(cfg.presign);
+        assert_eq!(cfg.public_endpoint, cfg.endpoint);
+        let err = S3Config::for_destination("other", &var)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "S3_DEST_OTHER_BUCKET is required");
+    }
+
+    #[test]
+    fn destination_config_defaults_and_overrides() {
+        let aws = S3Config::for_destination("a", &vars(&[("S3_DEST_A_BUCKET", "b")])).expect("aws");
+        assert_eq!(aws.region, "us-east-1");
+        assert!(aws.endpoint.is_none() && !aws.path_style);
+        let custom = S3Config::for_destination(
+            "a",
+            &vars(&[
+                ("S3_DEST_A_BUCKET", "b"),
+                ("S3_DEST_A_ENDPOINT", "http://store:9000"),
+                ("S3_DEST_A_PUBLIC_ENDPOINT", "https://files.example.com"),
+                ("S3_DEST_A_FORCE_PATH_STYLE", "0"),
+                ("S3_DEST_A_PRESIGN", "0"),
+            ]),
+        )
+        .expect("custom");
+        assert!(!custom.path_style && !custom.presign);
+        assert_eq!(
+            custom.public_endpoint.as_ref().map(|u| u.as_str()),
+            Some("https://files.example.com/")
+        );
+        let bad = S3Config::for_destination(
+            "a",
+            &vars(&[
+                ("S3_DEST_A_BUCKET", "b"),
+                ("S3_DEST_A_ENDPOINT", "not a url"),
+            ]),
+        );
+        assert!(bad
+            .unwrap_err()
+            .to_string()
+            .starts_with("S3_DEST_A_ENDPOINT: "));
+    }
+
+    #[test]
+    fn a_static_key_client_presigns_with_its_own_keys() {
+        let cfg = S3Config::for_destination(
+            "a",
+            &vars(&[
+                ("S3_DEST_A_BUCKET", "b"),
+                ("S3_DEST_A_ENDPOINT", "http://store:9000"),
+            ]),
+        )
+        .expect("config");
+        let client = S3Client::with_static_keys(cfg, "the-key-id".into(), "the-secret".into());
+        let url = client.presigned_get("app/1/loc", t0()).expect("presigned");
+        assert!(url.starts_with("http://store:9000/b/app/1/loc?"), "{url}");
+        assert!(
+            url.contains("X-Amz-Credential=the-key-id%2F20130524"),
+            "{url}"
+        );
     }
 
     #[test]

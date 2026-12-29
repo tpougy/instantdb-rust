@@ -52,6 +52,92 @@ pub async fn bootstrapped_state() -> Arc<AppState> {
     AppState::new(Config::from_env(), pool)
 }
 
+/// An `AppState` whose pool is one connection that ran `setup` first. With
+/// `BEGIN`, what the test writes is its own until the connection closes and
+/// rolls it back; a temp table shadows a real one, so queries on it fail.
+pub async fn one_connection_state(setup: &str) -> Arc<AppState> {
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://instant:instant@localhost:5432/instant".into());
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .expect("connect postgres");
+    sqlx::query(setup).execute(&pool).await.expect("setup");
+    AppState::new(Config::from_env(), pool)
+}
+
+/// Named storage destinations for the unit tests, registered once per test
+/// process: nothing listens on `unit_a`'s endpoint; `unit_b` (`PRESIGN=0`)
+/// and `unit_c` point at a local server that answers every request with 204
+/// and records its request line; `unit_blackhole`'s accepts connections and
+/// never answers. `unit_missing` is never registered. Returns what the
+/// answering server has received.
+pub fn destinations() -> &'static std::sync::Mutex<Vec<String>> {
+    use std::io::{Read, Write};
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local store");
+        let local = format!(
+            "http://{}",
+            listener.local_addr().expect("local store addr")
+        );
+        std::thread::spawn(move || {
+            for mut conn in listener.incoming().flatten() {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut buf) {
+                        Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let line = String::from_utf8_lossy(&head);
+                SEEN.lock()
+                    .expect("seen")
+                    .push(line.lines().next().unwrap_or_default().to_string());
+                let _ = conn.write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n");
+            }
+        });
+        // accepts every connection and never answers it
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind silent store");
+        let blackhole = format!("http://{}", silent.local_addr().expect("silent store addr"));
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for conn in silent.incoming().flatten() {
+                held.push(conn);
+            }
+        });
+        let vars: std::collections::HashMap<String, String> = [
+            ("S3_DESTINATIONS", "unit_a,unit_b,unit_blackhole,unit_c"),
+            ("S3_DEST_UNIT_A_BUCKET", "unit-a-bucket"),
+            ("S3_DEST_UNIT_A_ENDPOINT", "http://127.0.0.1:9"),
+            ("S3_DEST_UNIT_B_BUCKET", "unit-b-bucket"),
+            ("S3_DEST_UNIT_B_ENDPOINT", local.as_str()),
+            ("S3_DEST_UNIT_B_PRESIGN", "0"),
+            ("S3_DEST_UNIT_BLACKHOLE_BUCKET", "unit-blackhole-bucket"),
+            ("S3_DEST_UNIT_BLACKHOLE_ENDPOINT", blackhole.as_str()),
+            ("S3_DEST_UNIT_C_BUCKET", "unit-c-bucket"),
+            ("S3_DEST_UNIT_C_ENDPOINT", local.as_str()),
+        ]
+        .into_iter()
+        .flat_map(|(k, v)| {
+            let keys = k.strip_suffix("_BUCKET").map(|p| {
+                [
+                    (format!("{p}_ACCESS_KEY_ID"), "k".to_string()),
+                    (format!("{p}_SECRET_ACCESS_KEY"), "s".to_string()),
+                ]
+            });
+            std::iter::once((k.to_string(), v.to_string())).chain(keys.into_iter().flatten())
+        })
+        .collect();
+        crate::storage::register_destinations(&|k| vars.get(k).cloned())
+            .expect("unit destinations");
+    });
+    &SEEN
+}
+
 /// A fresh app (and creator) for test isolation.
 pub async fn mk_app(pool: &sqlx::PgPool) -> Uuid {
     let user_id = Uuid::new_v4();

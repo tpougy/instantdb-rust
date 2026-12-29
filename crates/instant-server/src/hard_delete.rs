@@ -24,7 +24,10 @@ const LOCK_KEY: i64 = 0x1a5d_e1e7_0000_0001;
 /// deliberately not cleaned directly here: deleting the app's triples fires
 /// migration 52's trigger, which queues every `$files.location-id` in
 /// `app_files_to_sweep` for storage_sweeper to delete after its grace period.
+/// The app's `rust_app_storage` row can go right away: the sweeper finds each
+/// object through its `rust_file_backends` marker, not the app's assignment.
 const RUST_APP_TABLES: &[&str] = &[
+    "rust_app_storage",
     "rust_blobs",
     "rust_tx_changes",
     "rust_webhook_history",
