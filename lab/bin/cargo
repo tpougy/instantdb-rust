@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# lab/bin/cargo <main|patch> <cargo args…>: cargo in the pinned toolchain
+# container, CPU and memory capped, one target volume per source tree.
+set -euo pipefail
+. "$(dirname "$0")/env.sh"
+which="$1"; shift
+case "$which" in
+  main) src="$SRC_MAIN" ;;
+  patch) src="$SRC_PATCH" ;;
+  *) echo "usage: cargo <main|patch> <args>" >&2; exit 2 ;;
+esac
+docker image inspect storageperapp-rust >/dev/null 2>&1 \
+  || docker build -q -t storageperapp-rust -f "$LAB/Dockerfile.rust" "$LAB" >&2
+# the unit-test database is its own container and network (bin/unitdb), so
+# tearing the lab down never pulls a network from under a running cargo
+net=()
+if docker network inspect storageperapp-unit >/dev/null 2>&1; then net=(--network storageperapp-unit); fi
+tty=(); [ -t 1 ] && tty=(-t)
+exec docker run --rm "${tty[@]}" --cpus "$BUILD_CPUS" --memory "$BUILD_MEM" "${net[@]}" \
+  --name "storageperapp-cargo-$which-$$" \
+  -v "$src":/src -w "${CARGO_WORKDIR:-/src}" \
+  -v storageperapp-cargo:/usr/local/cargo/registry \
+  -v "storageperapp-target-$which":/target \
+  -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS="$BUILD_CPUS" -e CARGO_PROFILE_DEV_DEBUG=0 \
+  -e CARGO_TERM_COLOR=never \
+  -e DATABASE_URL="${DATABASE_URL:-postgres://instant:instant@storageperapp-unitpg:5432/instant}" \
+  ${CARGO_DOCKER_ARGS:-} \
+  storageperapp-rust "${CARGO_BIN:-cargo}" "$@"

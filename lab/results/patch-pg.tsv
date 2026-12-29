@@ -1,0 +1,37 @@
+id	result	I1	I2	I3	seconds	detail	notes	title
+F00	PASS	ok	ok	ok	8.8			self-test: the invariant checker catches each violation
+F01	PASS	ok	ok	ok	19.0			receiving: the client disconnects mid-upload
+F02	PASS	ok	ok	ok	13.3			receiving: a file above the 100 MB limit
+F03	PASS	ok	ok	ok	22.2		destination rfs: statuses 200,200,200,200; node1 OOMKilled=false running=true; peak memory 778 MiB ; default (pg): statuses 200,200,200,200; node1 OOMKilled=false running=true; peak memory 1024 MiB	receiving: four 90 MB uploads at once on a 1 GB node
+F04	PASS	ok	ok	ok	12.6		destination rfs: client message: "upload to the storage destination failed" ; destination rfs: owner markers left behind by the failed upload: 1	writing to S3: the store is down
+F05	PASS	ok	ok	ok	32.2		destination rfs: 3 s latency -> status 200 in 5.0 s ; destination rfs: 256 kB/s for 5 MB -> status 200 in 20.8 s	writing to S3: the store is slow
+F06	PASS	ok	ok	ok	14.4			writing to S3: the store resets connections
+F07	PASS	ok	ok	ok	12.6		client message: "upload to the storage destination failed"	writing to S3: the bucket does not exist
+F08	PASS	ok	ok	ok	14.7		client message: "upload to the storage destination failed"	writing to S3: the credential is wrong
+F09	FAIL	ok	VIOLATED(2)	ok	6.8	I2: F09 destination rfs: object b6729520-379e-4923-a6c5-c149a776edde in rfs has no $files row and no sweep row	destination rfs: orphan object in [rfs], marker destination/rfs, sweep rows 0 ; default (pg): orphan object in [postgres], marker postgres/, sweep rows 0	between S3 and database: the transaction fails (check_violation)
+F10	FAIL	ok	VIOLATED(2)	ok	6.8	I2: F10 destination rfs: object f679c147-e5e9-41e0-ab2b-e41711042dc6 in rfs has no $files row and no sweep row	destination rfs: orphan object in [rfs], marker destination/rfs, sweep rows 0 ; default (pg): orphan object in [postgres], marker postgres/, sweep rows 0	between S3 and database: the transaction fails (insufficient_privilege)
+F11	FAIL	ok	VIOLATED(2)	ok	47.9	I2: F11 destination rfs: object d547a82f-bbae-45d7-aa75-de4ddee5895b in rfs has no $files row and no sweep row	destination rfs: orphan object in [rfs], marker destination/rfs, sweep rows 0 ; default (pg): orphan object in [postgres], marker postgres/, sweep rows 0	between S3 and database: the process dies before the commit
+F12	PASS	ok	ok	ok	12.6		destination rfs: after the client hung up without reading, the first attempt left no $files row ; default (pg): after the client hung up without reading, the first attempt left no $files row	after the commit: the response is lost and the client retries
+F13	FAIL	ok	VIOLATED(20)	ok	9.3	I2: F13 default (pg): object 98394c7b-5ecb-458d-9acf-89430913464b in postgres has no $files row and no sweep row	destination rfs: rounds where one of the two uploads did not return 200: 0/20 ; default (pg): rounds where one of the two uploads did not return 200: 0/20	concurrency: two uploads to the same path
+F14	FAIL	ok	VIOLATED(13)	ok	9.7	I2: F14 destination rfs: object f5496e27-f2f6-4107-b79b-471516536a75 in rfs has no $files row and no sweep row	destination rfs: outcomes {"upload 200 / delete 200":19,"upload 400 validation-failed / delete 200":1} ; destination rfs: 19/20 paths survived the race ; default (pg): outcomes {"upload 400 validation-failed / delete 200":6,"upload 200 / delete 200":14} ; default (pg): 8/20 paths survived the race	concurrency: an upload racing a delete of the same path
+F15	PASS	ok	ok	ok	11.2			deleting: the S3 delete fails
+F16	PASS	ok	ok	ok	14.7			deleting: the app is hard-deleted and the sweeper runs after the grace
+F17	PASS	ok	ok	ok	16.8			switching: the destination changes while an upload is in flight
+F18	PASS	ok	ok	ok	9.0			switching: default -> A -> B -> A -> default with files at every step
+F19	PASS	ok	ok	ok	8.0			switching: a stream is open while the destination changes (finalize_blob)
+F20	PASS	ok	ok	ok	6.7			configuration: an invalid row
+F21	PASS	ok	ok	ok	31.4		terminated 3 LISTEN backend(s) right before changing the row	configuration: a lost NOTIFY / a node without LISTEN
+F22	PASS	ok	ok	ok	16.7		destination rfs: 1 client retries ; default (pg): 1 client retries	configuration: a node restarts under upload traffic
+F23	PASS	ok	ok	ok	21.9			configuration: two nodes on one database, and a node without the destination
+F24	PASS	ok	ok	ok	6.7			configuration: a destination listed without bucket or keys
+F25	PASS	ok	ok	ok	56.4		storage delete route while the destination is gone: status 200	configuration: a destination is removed from the env while it holds files
+F26	PASS	ok	ok	ok	96.0			rollback: the main binary runs on a database used by the patch, and back
+F27	PASS	ok	ok	ok	7.3			identity: two destinations whose buckets have the same name
+F28	PASS	ok	ok	ok	13.4			real use: the admin SDK and instant-cli
+F29	FAIL	ok	ok	ok	8.6	HEAD works end to end (expected 200, got 403)	HEAD /storage/serve -> 307; following it -> 403 from the store (content-length null)	reading: the shape of a download (redirect, Range, HEAD, old URL)
+F30	N/A	-	-	-	0.1	only the s3 profile presigns $files.url		requirement 2: an unconfigured app on a node whose default is S3 with presigning
+F31	FAIL	VIOLATED(1)	VIOLATED(1)	VIOLATED(2)	44.9	I1: F31 F31: $files 3b10b5be-12ef-42da-ae6a-efa3dabe90b1 has no object in rfs | I2: F31 F31: object 7e2e5024-1275-4335-b3d1-40e1c1d2ccc5 in rfs has no $files row and no sweep row | I3: F31 F31: object 7e2e5024-1275-4335-b3d1-40e1c1d2ccc5 is in rfs but its marker says postgres	after deleting a file: sweep row REMOVED, object in the original bucket STILL THERE (the store answers the DELETE of a missing key with success)	operation: the same destination name is pointed at another bucket
+F32	FAIL	ok	VIOLATED(3)	ok	62.7	I2: F32 default: object 30135904-dad2-487a-94a1-130ad369cee7 in postgres has no $files row and no sweep row		sweeper: a dead destination with the oldest rows does not hold back the others
+F33	PASS	ok	ok	ok	60.2		40 due rows in the silent destination; rows queued after its pass began: default store swept after 32.869 s, next destination (rfs) after 33.415 s	sweeper: a destination that accepts and never answers does not delay the others
+F34	PASS	ok	ok	ok	8.6		default store: 200 {"content-type":"text/html","content-security-policy":"sandbox; default-src 'none'","x-content-type-options":"nosniff","access-control-allow-origin":"*"} ; destination, the store's answer to Origin: null: 200 {"content-type":"text/html","content-security-policy":null,"x-content-type-options":null,"access-control-allow-origin":null}	reading: response headers of a default-store file and of a destination file
+F35	N/A	-	-	-	0.1	needs the s3 profile		mixed fleet: a presigning S3 node without destinations reads a destination's file

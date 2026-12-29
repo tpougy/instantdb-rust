@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# lab/bin/build <main|patch>: builds instant-server and copies the binary out.
+set -euo pipefail
+. "$(dirname "$0")/env.sh"
+which="$1"
+"$LAB/bin/cargo" "$which" build -p instant-server
+docker run --rm -v "storageperapp-target-$which":/target:ro -v "$OUT/$which":/out \
+  storageperapp-rust sh -c 'cp /target/debug/instant-server /out/instant-server.tmp && mv /out/instant-server.tmp /out/instant-server && chown '"$(id -u):$(id -g)"' /out/instant-server'
+ls -l "$OUT/$which/instant-server"

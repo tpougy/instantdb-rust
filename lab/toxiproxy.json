@@ -1,0 +1,5 @@
+[
+  { "name": "rustfs", "listen": "0.0.0.0:19000", "upstream": "rustfs:9000", "enabled": true },
+  { "name": "minio", "listen": "0.0.0.0:19001", "upstream": "minio:9000", "enabled": true },
+  { "name": "pg", "listen": "0.0.0.0:15432", "upstream": "pg:5432", "enabled": true }
+]

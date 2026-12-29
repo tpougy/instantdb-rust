@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# lab/bin/ci-e2e <main|patch> <minio|rustfs>
+# The storage part of the repository's CI job, locally: Postgres 17, the S3
+# store and every server node share one network namespace, so the e2e scripts
+# find everything on localhost exactly like on a CI runner. The scripts are
+# always the patch tree's; the server binary is the one named.
+set -euo pipefail
+. "$(dirname "$0")/env.sh"
+bin="$1"; store="${2:-minio}"
+[ -x "$OUT/$bin/instant-server" ] || { echo "missing $OUT/$bin/instant-server" >&2; exit 1; }
+docker rm -f storageperapp-ci-store storageperapp-ci-pg >/dev/null 2>&1 || true
+docker run -d --name storageperapp-ci-pg --memory 2g \
+  -e POSTGRES_USER=instant -e POSTGRES_PASSWORD=instant -e POSTGRES_DB=instant \
+  postgres:17 postgres -c max_connections=400 -c fsync=off >/dev/null
+ns=(--network container:storageperapp-ci-pg)
+case "$store" in
+  minio)
+    docker run -d --name storageperapp-ci-store "${ns[@]}" --memory 1g \
+      -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
+      pgsty/minio:RELEASE.2026-08-04T00-00-00Z server /data --address ":9000" >/dev/null ;;
+  rustfs)
+    docker run -d --name storageperapp-ci-store "${ns[@]}" --memory 1g \
+      -e RUSTFS_ADDRESS=:9000 -e RUSTFS_VOLUMES=/data -e RUSTFS_REGION=us-east-1 -e RUSTFS_CONSOLE_ENABLE=false \
+      -e RUSTFS_ACCESS_KEY=minioadmin -e RUSTFS_SECRET_KEY=minioadmin \
+      rustfs/rustfs@sha256:b81d16a90ee25bd9511280127ca1471788c6e874cf0f0da759645f46b2dc1d74 >/dev/null ;;
+  *) echo "store must be minio or rustfs" >&2; exit 2 ;;
+esac
+for i in $(seq 1 60); do docker exec storageperapp-ci-pg pg_isready -U instant -d instant >/dev/null 2>&1 && break; sleep 1; done
+sleep 3
+# buckets, with the same mc image and command CI uses
+docker run --rm "${ns[@]}" --entrypoint /bin/sh pgsty/mc:RELEASE.2026-09-16T00-00-00Z -c \
+  "for i in 1 2 3 4 5 6 7 8 9 10; do mc alias set local http://localhost:9000 minioadmin minioadmin >/dev/null 2>&1 && break; sleep 2; done; \
+   mc mb --ignore-existing local/instant-rust-bucket local/instant-rust-alpha local/instant-rust-beta"
+docker image inspect storageperapp-runner >/dev/null 2>&1 || docker build -q -t storageperapp-runner -f "$LAB/Dockerfile.runner" "$LAB" >/dev/null
+set +e
+docker run --rm "${ns[@]}" --name storageperapp-ci-run --memory 6g --cpus 8 \
+  -v "$SRC_PATCH":/repo -v "$LAB":/lab:ro -v "$OUT":/out:ro \
+  -e BIN="$bin" -e STORE="$store" -e CI_ONLY="${CI_ONLY:-}" \
+  storageperapp-runner bash /lab/ci/e2e.sh
+code=$?
+set -e
+docker rm -f storageperapp-ci-store storageperapp-ci-pg >/dev/null 2>&1 || true
+exit $code

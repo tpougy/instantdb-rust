@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# lab/bin/sdk: builds, once, the vendored admin SDK and instant-cli that the
+# F28 scenario and the repository's e2e scripts import (same commands as CI).
+set -euo pipefail
+. "$(dirname "$0")/env.sh"
+"$LAB/bin/runner" bash -c '
+  set -e
+  cd /repo/LEGACY/client
+  if [ -f packages/admin/dist/esm/index.js ] && [ -f packages/cli/dist/index.js ]; then echo "sdk: already built"; exit 0; fi
+  pnpm install --frozen-lockfile --filter "@instantdb/admin..." --filter "instant-cli..." 2>&1 | tail -2
+  pnpm --filter "@instantdb/admin..." run build 2>&1 | tail -2
+  pnpm --filter "@instantdb/version" --filter "@instantdb/core" --filter "@instantdb/platform" --filter "instant-cli" run build 2>&1 | tail -2
+  echo "sdk: built"'

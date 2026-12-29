@@ -1,0 +1,37 @@
+id	result	I1	I2	I3	seconds	detail	notes	title
+F00	PASS	ok	ok	ok	10.9			self-test: the invariant checker catches each violation
+F01	PASS	ok	ok	ok	14.7			receiving: the client disconnects mid-upload
+F02	PASS	ok	ok	ok	12.9			receiving: a file above the 100 MB limit
+F03	PASS	ok	ok	ok	17.2		default (s3): statuses 200,200,200,200; node1 OOMKilled=false running=true; peak memory 775 MiB	receiving: four 90 MB uploads at once on a 1 GB node
+F04	PASS	ok	ok	ok	12.6		default (s3): client message: "s3 request failed: error sending request for url (http://toxiproxy:19001/default-bucket/487d825a-ab2e-4ed8-bf06-139dea1c6d59/9/b0b94c86-4e36-4f03-854e-bed4e706 ; default (s3): owner markers left behind by the failed upload: 1	writing to S3: the store is down
+F05	PASS	ok	ok	ok	32.3		default (s3): 3 s latency -> status 200 in 3.0 s ; default (s3): 256 kB/s for 5 MB -> status 200 in 22.9 s	writing to S3: the store is slow
+F06	PASS	ok	ok	ok	14.2			writing to S3: the store resets connections
+F07	PASS	ok	ok	ok	37.5		default store client message: "s3 put failed: 404 Not Found <?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message><Key>63349260-3659-4bb1-b950-ebdeb9728b5	writing to S3: the bucket does not exist
+F08	PASS	ok	ok	ok	37.4			writing to S3: the credential is wrong
+F09	FAIL	ok	VIOLATED(1)	ok	6.6	I2: F09 default (s3): object c8d6fff6-0c2e-4246-b4c9-84680aec79f1 in default has no $files row and no sweep row	default (s3): orphan object in [default], marker s3/default-bucket, sweep rows 0	between S3 and database: the transaction fails (check_violation)
+F10	FAIL	ok	VIOLATED(1)	ok	6.5	I2: F10 default (s3): object 4d0d344b-3b69-41b1-a9ff-11d475896add in default has no $files row and no sweep row	default (s3): orphan object in [default], marker s3/default-bucket, sweep rows 0	between S3 and database: the transaction fails (insufficient_privilege)
+F11	FAIL	ok	VIOLATED(1)	ok	22.9	I2: F11 default (s3): object b810f23d-a09d-4c5b-bc60-fa88cc0c15eb in default has no $files row and no sweep row	default (s3): orphan object in [default], marker s3/default-bucket, sweep rows 0	between S3 and database: the process dies before the commit
+F12	PASS	ok	ok	ok	8.5		default (s3): after the client hung up without reading, the first attempt left no $files row	after the commit: the response is lost and the client retries
+F13	PASS	ok	ok	ok	8.7		default (s3): rounds where one of the two uploads did not return 200: 0/20	concurrency: two uploads to the same path
+F14	FAIL	ok	VIOLATED(2)	ok	11.2	I2: F14 default (s3): object 866e3c50-e084-4b6f-a0db-d524946604b2 in default has no $files row and no sweep row	default (s3): outcomes {"upload 200 / delete 200":18,"upload 400 validation-failed / delete 200":2} ; default (s3): 18/20 paths survived the race	concurrency: an upload racing a delete of the same path
+F15	PASS	ok	ok	ok	8.6			deleting: the S3 delete fails
+F16	PASS	ok	ok	ok	14.3			deleting: the app is hard-deleted and the sweeper runs after the grace
+F17	N/A	-	-	-	0.1	needs named destinations		switching: the destination changes while an upload is in flight
+F18	N/A	-	-	-	0.1	needs named destinations		switching: default -> A -> B -> A -> default with files at every step
+F19	PASS	ok	ok	ok	10.2		main: no destination to switch to; this run is the baseline for the stream itself	switching: a stream is open while the destination changes (finalize_blob)
+F20	N/A	-	-	-	0.1	needs rust_app_storage		configuration: an invalid row
+F21	N/A	-	-	-	0.1	needs rust_app_storage		configuration: a lost NOTIFY / a node without LISTEN
+F22	PASS	ok	ok	ok	10.4		default (s3): 1 client retries	configuration: a node restarts under upload traffic
+F23	PASS	ok	ok	ok	8.4		main: the mixed-fleet half needs named destinations	configuration: two nodes on one database, and a node without the destination
+F24	N/A	-	-	-	0.1	needs named destinations		configuration: a destination listed without bucket or keys
+F25	N/A	-	-	-	0.1	needs named destinations		configuration: a destination is removed from the env while it holds files
+F26	N/A	-	-	-	0.1	needs named destinations		rollback: the main binary runs on a database used by the patch, and back
+F27	N/A	-	-	-	0.1	needs named destinations		identity: two destinations whose buckets have the same name
+F28	PASS	ok	ok	ok	9.9			real use: the admin SDK and instant-cli
+F29	PASS	ok	ok	ok	8.5		main: $files.url is a presigned S3 url; HEAD -> 403; Range -> 206 with 10 bytes	reading: the shape of a download (redirect, Range, HEAD, old URL)
+F30	PASS	ok	ok	ok	6.4			requirement 2: an unconfigured app on a node whose default is S3 with presigning
+F31	N/A	-	-	-	0.1	needs named destinations		operation: the same destination name is pointed at another bucket
+F32	N/A	-	-	-	0.1	needs named destinations		sweeper: a dead destination with the oldest rows does not hold back the others
+F33	N/A	-	-	-	0.1	needs named destinations		sweeper: a destination that accepts and never answers does not delay the others
+F34	PASS	ok	ok	ok	6.4		default store: 200 {"content-type":"text/html","content-security-policy":null,"x-content-type-options":"nosniff","access-control-allow-origin":"https://app.example.com"}	reading: response headers of a default-store file and of a destination file
+F35	N/A	-	-	-	0.1	needs named destinations		mixed fleet: a presigning S3 node without destinations reads a destination's file

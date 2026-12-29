@@ -1,0 +1,5 @@
+# Same toolchain image as the repository's Dockerfile builder stage.
+FROM rust:1.98-slim-bookworm
+RUN apt-get update && apt-get install -y pkg-config libssl-dev postgresql-client ca-certificates curl python3 \
+    && rm -rf /var/lib/apt/lists/*
+RUN rustup component add rustfmt clippy

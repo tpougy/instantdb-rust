@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# lab/bin/runner <command…>: runs a command in the runner container of the
+# lab that bin/up brought up (same binary and profile).
+set -euo pipefail
+. "$(dirname "$0")/env.sh"
+[ -f "$LAB/.state" ] && . "$LAB/.state"
+export BIN="${BIN:?run bin/up first}" LAB_PROFILE="${LAB_PROFILE:?run bin/up first}" PG_IMAGE="${PG_IMAGE:-postgres:18.6}"
+exec docker compose -p "$PROJECT" -f "$LAB/compose.yml" --profile tools run --rm -T \
+  -e LAB_SLOW="${LAB_SLOW:-0}" -e LAB_ONLY="${LAB_ONLY:-}" runner "$@" 2> >(grep -v '^ Container ' >&2)

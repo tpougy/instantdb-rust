@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# lab/bin/down: stops the lab and removes its containers, network and data
+# volumes. The build caches (storageperapp-cargo, storageperapp-target-*,
+# storageperapp-worker-home) stay; remove them by name with `docker volume rm`.
+set -euo pipefail
+. "$(dirname "$0")/env.sh"
+export BIN="${BIN:-patch}" LAB_PROFILE="${LAB_PROFILE:-disk}"
+docker compose -p "$PROJECT" -f "$LAB/compose.yml" --profile tools down -v --remove-orphans
+docker rm -f storageperapp-unitpg storageperapp-ci-pg storageperapp-ci-store storageperapp-bugpg >/dev/null 2>&1 || true
+docker network rm storageperapp-unit >/dev/null 2>&1 || true

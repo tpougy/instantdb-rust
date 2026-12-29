@@ -1,0 +1,6 @@
+id	result	I1	I2	I3	seconds	detail	notes	title
+F16	PASS	ok	ok	ok	16.0			deleting: the app is hard-deleted and the sweeper runs after the grace
+F18	PASS	ok	ok	ok	8.9			switching: default -> A -> B -> A -> default with files at every step
+F20	PASS	ok	ok	ok	6.7			configuration: an invalid row
+F23	PASS	ok	ok	ok	23.9			configuration: two nodes on one database, and a node without the destination
+F26	PASS	ok	ok	ok	95.6			rollback: the main binary runs on a database used by the patch, and back

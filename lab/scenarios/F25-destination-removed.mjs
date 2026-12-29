@@ -1,0 +1,37 @@
+import { scenario, L } from "../lib/scenario.mjs";
+await scenario("F25", "configuration: a destination is removed from the env while it holds files", async (t) => {
+  if (!L.IS_PATCH) t.na("needs named destinations");
+  const app = t.app();
+  L.assign(app, "mio");
+  const ups = [];
+  for (let i = 0; i < 4; i++) ups.push(await L.upload(L.N1, app, `f${i}.txt`, `file ${i}`));
+  t.expect(ups.every((u) => u.status === 200), "four files in mio");
+  const without = { S3_DESTINATIONS: "rfs,badbucket,badkey" };
+  await t.reconfigure("node1", without);
+  await t.reconfigure("node2", without);
+  for (const u of ups.slice(0, 2)) t.eq((await L.deleteEntity(L.N1, app, u.id)).status, 200, "delete a $files entity while the destination is gone");
+  const get = await L.download(L.serveUrl(L.N1, app.appId, ups[2].loc), { redirect: "manual" });
+  t.eq(get.status, 500, "download of a file in the removed destination answers 500");
+  const up = await L.upload(L.N2, app, "new.txt", "must not be stored");
+  t.eq(up.status, 500, "upload of the app still bound to it fails");
+  t.eq(up.body?.message, L.NOT_CONFIGURED, "with the explicit message");
+  const del = await L.del(L.N2, app, "f3.txt");
+  t.note(`storage delete route while the destination is gone: status ${del.status}`);
+  await L.sleep(6000);
+  t.eq(L.psql(`SELECT count(*) FROM app_files_to_sweep WHERE app_id = '${app.appId}' AND process_id IS NULL`), "3", "the three sweep rows wait, unclaimed");
+  let present = 0;
+  for (const u of ups) if (await L.hasObject("mio", app.appId, u.loc)) present++;
+  t.eq(present, 4, "all four objects are still in mio");
+  const mid = await t.invariants({ settle: false });
+  t.eq(mid.i1.length + mid.i2.length + mid.i3.length, 0, "the three invariants hold while the destination is gone");
+  t.eq((await L.listObjects("default", `${app.appId}/`)).length, 0, "nothing was written to the default bucket");
+  // put the destination back
+  await t.reconfigure("node1", null);
+  await t.reconfigure("node2", null);
+  const row = await L.fileRow(L.N1, app, "f2.txt");
+  t.eq((await L.download(row.url)).text, "file 2", "restored: the surviving file is readable again");
+  await L.waitFor("the queue to drain", () => L.queued(app) === 0, 60000);
+  present = 0;
+  for (const u of ups) if (await L.hasObject("mio", app.appId, u.loc)) present++;
+  t.eq(present, 1, "restored: the deleted objects were removed from mio, the surviving one stays");
+});

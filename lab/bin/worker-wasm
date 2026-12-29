@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# lab/bin/worker-wasm <main|patch>: the "Build the Worker" step of the
+# repository's CI (crates/instant-worker, Rust beta, wasm32-unknown-emscripten,
+# worker-build --emscripten --release) in a container. The source tree is
+# copied first, so nothing is written into it.
+set -euo pipefail
+. "$(dirname "$0")/env.sh"
+which="$1"
+case "$which" in main) src="$SRC_MAIN" ;; patch) src="$SRC_PATCH" ;; *) echo "usage: worker-wasm <main|patch>" >&2; exit 2 ;; esac
+rev=$(grep -E '^\s*WORKERS_RS_REV:' "$src/.github/workflows/ci.yml" | head -1 | awk '{print $2}')
+docker image inspect storageperapp-rust >/dev/null 2>&1 || docker build -q -t storageperapp-rust -f "$LAB/Dockerfile.rust" "$LAB" >&2
+exec docker run --rm --cpus "$BUILD_CPUS" --memory "$BUILD_MEM" --name "storageperapp-worker-$which" \
+  -v "$src":/src:ro \
+  -v storageperapp-worker-home:/root \
+  -v storageperapp-cargo:/usr/local/cargo/registry \
+  -v "storageperapp-target-worker-$which":/build \
+  -e WORKERS_RS_REV="$rev" -e CARGO_TERM_COLOR=never \
+  storageperapp-rust bash -euc '
+    apt-get update -qq >/dev/null && apt-get install -y -qq git python3 xz-utils bzip2 curl ca-certificates nodejs npm >/dev/null 2>&1 || true
+    mkdir -p /build/src && cd /build/src
+    tar -C /src --exclude=./target --exclude=./node_modules --exclude=./client --exclude=./.git --exclude=./.pnpm-store --exclude=./LEGACY/client -cf - . | tar -xf -
+    cd crates/instant-worker
+    rustup show active-toolchain || rustup toolchain install
+    export PATH=/root/.local/bin:$PATH
+    command -v worker-build >/dev/null || cargo install -q --locked --root /root/.local --git https://github.com/cloudflare/workers-rs --rev "$WORKERS_RS_REV" worker-build
+    worker-build --emscripten --release
+    ls -l build/index_bg.wasm
+    sha256sum build/index_bg.wasm'

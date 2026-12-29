@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# lab/bin/up <main|patch> <disk|s3|pg> [PG_IMAGE]
+# Tears the lab down (with its volumes) and brings it up with the given
+# server binary and default-store profile. Returns when all nodes are healthy.
+set -euo pipefail
+. "$(dirname "$0")/env.sh"
+export BIN="$1" LAB_PROFILE="$2" PG_IMAGE="${3:-${PG_IMAGE:-postgres:18.6}}"
+[ -x "$OUT/$BIN/instant-server" ] || { echo "missing $OUT/$BIN/instant-server (run bin/build $BIN)" >&2; exit 1; }
+dc() { docker compose -p "$PROJECT" -f "$LAB/compose.yml" "$@"; }
+docker image inspect storageperapp-rust >/dev/null 2>&1 \
+  || docker build -q -t storageperapp-rust -f "$LAB/Dockerfile.rust" "$LAB"
+dc --profile tools down -v --remove-orphans >/dev/null 2>&1 || true
+dc --profile tools build -q runner
+dc up -d --wait pg
+dc up -d rustfs minio toxiproxy blackhole
+run() { dc --profile tools run --rm -T runner "$@"; }
+run bash -c 'for db in instant unit; do (cd /repo && DATABASE_URL=postgres://instant:instant@pg:5432/$db ./scripts/apply-migrations.sh) | tail -1; done'
+run node /lab/lib/mkbuckets.mjs
+dc up -d node1 node2 node3
+run node /lab/lib/wait-health.mjs
+printf 'BIN=%s\nLAB_PROFILE=%s\nPG_IMAGE=%s\n' "$BIN" "$LAB_PROFILE" "$PG_IMAGE" > "$LAB/.state"
+echo "lab up: bin=$BIN profile=$LAB_PROFILE pg=$PG_IMAGE"
